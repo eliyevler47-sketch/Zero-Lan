@@ -4,22 +4,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 class Storage {
-  /// Kullanıcının seçtiği kayıt klasörü (null = varsayılan).
-  static String? customDir;
-
-  static Future<bool> canWrite(Directory d) async {
-    try {
-      await d.create(recursive: true);
-      final f = File('${d.path}${Platform.pathSeparator}.zl_test');
-      await f.writeAsString('1');
-      await f.delete();
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  static Future<Directory> defaultDir() async {
+  static Future<Directory> receiveDir() async {
     Directory d;
     if (Platform.isAndroid) {
       if (await Permission.manageExternalStorage.isGranted) {
@@ -41,15 +26,6 @@ class Storage {
     return d;
   }
 
-  static Future<Directory> receiveDir() async {
-    final c = customDir;
-    if (c != null && c.isNotEmpty) {
-      final d = Directory(c);
-      if (await canWrite(d)) return d;
-    }
-    return defaultDir();
-  }
-
   static String safeName(String n) {
     var s = n
         .split(RegExp(r'[\\/]'))
@@ -60,7 +36,7 @@ class Storage {
     return s;
   }
 
-  /// Aynı isim varsa "dosya (1).ext" üretir; üzerine yazmaz.
+  /// Ayni isim varsa "dosya (1).ext" uretir; uzerine yazmaz.
   static Future<File> uniqueFile(Directory dir, String name) async {
     final sep = Platform.pathSeparator;
     var f = File('${dir.path}$sep$name');
