@@ -1,4 +1,5 @@
 import glob
+import os
 import re
 
 MANIFEST = 'android/app/src/main/AndroidManifest.xml'
@@ -123,6 +124,56 @@ class TransferService : Service() {
 }
 '''
 
+# Tum eklentileri compileSdk 36'ya zorlar (AAR metadata hatasini cozer).
+GRADLE_KTS_FIX = '''// zerolan-compilesdk
+subprojects {
+    val zlFix = Action<Project> {
+        if (name != "app") {
+            extensions.findByName("android")?.withGroovyBuilder { "compileSdkVersion"(36) }
+        }
+    }
+    if (state.executed) zlFix.execute(this) else afterEvaluate(zlFix)
+}
+
+'''
+
+GRADLE_GROOVY_FIX = '''// zerolan-compilesdk
+subprojects {
+    def zlFix = { p ->
+        if (p.name != 'app' && p.hasProperty('android')) {
+            p.android.compileSdkVersion 36
+        }
+    }
+    if (project.state.executed) {
+        zlFix(project)
+    } else {
+        afterEvaluate(zlFix)
+    }
+}
+
+'''
+
+
+def patch_gradle():
+    for path, fix in (('android/build.gradle.kts', GRADLE_KTS_FIX),
+                      ('android/build.gradle', GRADLE_GROOVY_FIX)):
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding='utf-8') as f:
+            g = f.read()
+        if 'zerolan-compilesdk' in g:
+            return
+        if 'allprojects' in g:
+            g = g.replace('allprojects', fix + 'allprojects', 1)
+        else:
+            g = g + '\n' + fix
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(g)
+        print('Gradle compileSdk yamasi uygulandi:', path)
+        return
+    raise SystemExit('android/build.gradle(.kts) bulunamadi')
+
+
 # --- Manifest ---
 with open(MANIFEST, encoding='utf-8') as f:
     m = f.read()
@@ -157,5 +208,8 @@ with open(main_path, 'w', encoding='utf-8') as f:
 service_path = main_path.replace('MainActivity.kt', 'TransferService.kt')
 with open(service_path, 'w', encoding='utf-8') as f:
     f.write(SERVICE.replace('__PKG__', pkg))
+
+# --- Gradle ---
+patch_gradle()
 
 print('Android yamasi uygulandi:', pkg)
