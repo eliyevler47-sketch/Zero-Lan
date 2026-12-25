@@ -11,8 +11,9 @@ import 'models.dart';
 const _readChunk = 256 << 10;
 
 class _Fatal implements Exception {
-  _Fatal(this.msg);
+  _Fatal(this.msg, [this.canceled = false]);
   final String msg;
+  final bool canceled;
 }
 
 class _Stall implements Exception {
@@ -24,70 +25,98 @@ class Sender {
   Sender(this.app);
   final AppState app;
 
-  Future<void> sendFile(Peer peer, String path, {required String name}) async {
+  Future<Transfer> create(Peer peer, String path, String name,
+      {bool tempCopy = false}) async {
     final file = File(path);
     final size = await file.length();
     final mtime = (await file.stat()).modified.millisecondsSinceEpoch;
-    // Kararli kimlik: uygulama yeniden acilsa bile ayni dosya kaldigi yerden devam eder.
+    // Kararlı kimlik: uygulama yeniden açılsa bile aynı dosya kaldığı yerden devam eder.
     final id = md5
         .convert(utf8.encode('${app.selfId}|${peer.id}|$name|$size|$mtime'))
         .toString();
-    final t = Transfer(id: id, name: name, size: size, incoming: false, peerName: peer.name);
-    app.addTransfer(t);
+    final t = Transfer(
+      id: id,
+      name: name,
+      size: size,
+      incoming: false,
+      peerName: peer.name,
+      peer: peer,
+      path: path,
+      tempCopy: tempCopy,
+    );
+    t.note = 'sırada';
+    return t;
+  }
 
+  Future<void> _sleep(Transfer t, int seconds) async {
+    for (var i = 0; i < seconds * 5; i++) {
+      if (t.cancelRequested || t.pauseRequested) return;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+  }
+
+  void _paused(Transfer t) {
+    t.pauseRequested = false;
+    t.mark(TState.paused, 'duraklatıldı');
+    app.log('Duraklatıldı: ${t.name} @ ${fmtBytes(t.done)}');
+    app.changed();
+  }
+
+  /// Tamamlanana, hata verene, iptal edilene veya duraklatılana kadar çalışır.
+  Future<void> run(Peer peer, Transfer t) async {
+    final file = File(t.path!);
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8)
       ..idleTimeout = const Duration(seconds: 5);
     var fails = 0;
+    t.mark(TState.waiting, 'Alıcıya bağlanılıyor…');
+    app.log('Gönderim başladı: ${t.name} → ${peer.name}');
+    app.changed();
     try {
-      while (!t.cancelRequested) {
+      while (true) {
+        if (t.cancelRequested) break;
+        if (t.pauseRequested) {
+          _paused(t);
+          return;
+        }
         final before = t.done;
         try {
+          if (!await file.exists()) throw _Fatal('Kaynak dosya bulunamadı');
           final got = await _prepare(client, peer, t);
-          if (got > size) throw _Fatal('Alicidaki dosya daha buyuk');
+          if (got > t.size) throw _Fatal('Alıcıdaki dosya daha büyük');
           t.done = got;
-          if (got < size) await _upload(client, peer, file, t, got);
+          if (got < t.size) await _upload(client, peer, file, t, got);
           await _complete(client, peer, t);
           t
-            ..done = size
-            ..speed = 0
-            ..state = TState.done
-            ..note = 'tamamlandi';
+            ..done = t.size
+            ..mark(TState.done, 'Gönderildi');
+          app.log('Gönderim tamamlandı: ${t.name}');
           app.changed();
           return;
         } on _Fatal catch (e) {
-          t
-            ..state = TState.failed
-            ..speed = 0
-            ..note = e.msg;
+          t.mark(e.canceled ? TState.canceled : TState.failed, e.msg);
+          app.log('${t.name}: ${e.msg}');
           app.changed();
           return;
         } catch (e) {
           if (t.cancelRequested) break;
-          fails = t.done > before ? 1 : fails + 1;
-          if (fails > 60) {
-            t
-              ..state = TState.failed
-              ..speed = 0
-              ..note = 'cok fazla hata: $e';
-            app.changed();
+          if (t.pauseRequested) {
+            _paused(t);
             return;
           }
-          t
-            ..state = TState.retrying
-            ..speed = 0
-            ..retries += 1
-            ..note = e is _Stall
-                ? 'takildi (${e.why}) -> yeniden baglaniyor'
-                : 'baglanti hatasi -> yeniden deneniyor';
+          fails = t.done > before ? 1 : fails + 1;
+          t.retries += 1;
+          final reason = e is _Stall ? 'takıldı (${e.why})' : 'bağlantı hatası';
+          var detail = e is _Stall ? '' : e.toString().replaceAll('\n', ' ');
+          if (detail.length > 110) detail = '${detail.substring(0, 110)}…';
+          t.mark(TState.retrying, '$reason → $fails. deneme ${detail.isEmpty ? '' : '· $detail'}');
+          app.log('[${t.name}] @${fmtBytes(t.done)} $reason ${e is _Stall ? '' : e}');
           app.changed();
-          await Future<void>.delayed(Duration(seconds: min(2 * fails, 10)));
+          await _sleep(t, min(2 * fails, 6));
         }
       }
-      t
-        ..state = TState.canceled
-        ..speed = 0
-        ..note = 'iptal edildi';
+      t.mark(TState.canceled, 'iptal edildi');
+      app.log('Gönderim iptal edildi: ${t.name}');
       app.changed();
       await _cancel(client, peer, t);
     } finally {
@@ -106,19 +135,35 @@ class Sender {
     }));
     final res = await req.close().timeout(const Duration(minutes: 2));
     final body = await utf8.decoder.bind(res).join();
-    if (res.statusCode == 403) throw _Fatal('Alici reddetti');
+    if (res.statusCode == 403) throw _Fatal('Alıcı reddetti');
+    if (res.statusCode == 410) throw _Fatal('Alıcı iptal etti', true);
     if (res.statusCode != 200) throw HttpException('prepare ${res.statusCode}');
     return ((jsonDecode(body) as Map<String, dynamic>)['received'] as num).toInt();
   }
 
   Stream<List<int>> _chunks(File f, int start) async* {
     final raf = await f.open();
+    final clock = Stopwatch()..start();
+    var counted = 0;
+    var lastLimit = app.speedLimitMB;
     try {
       await raf.setPosition(start);
       while (true) {
         final b = await raf.read(_readChunk);
         if (b.isEmpty) break;
         yield b;
+        final limitMB = app.speedLimitMB;
+        if (limitMB != lastLimit) {
+          lastLimit = limitMB;
+          clock.reset();
+          counted = 0;
+        }
+        if (limitMB > 0) {
+          counted += b.length;
+          final due = (counted * 1e6 / (limitMB * 1048576)).round();
+          final wait = due - clock.elapsedMicroseconds;
+          if (wait > 2000) await Future<void>.delayed(Duration(microseconds: wait));
+        }
       }
     } finally {
       await raf.close();
@@ -130,9 +175,8 @@ class Sender {
     req.bufferOutput = false;
     req.contentLength = t.size - offset;
     req.headers.contentType = ContentType.binary;
-    t
-      ..state = TState.active
-      ..note = '';
+    t.mark(TState.active, '');
+    t.smoothSpeed = 0;
     app.changed();
 
     var sent = offset;
@@ -142,20 +186,26 @@ class Sender {
     final hist = <int>[offset];
     final stall = Completer<void>();
 
-    // Hiz bekcisi: 20 sn ortalama hiz esigin altina inerse baglantiyi kes, devam et.
+    // Bekçi: veri akmıyorsa veya hız çökmüşse bağlantıyı kes, kaldığı yerden devam et.
     final timer = Timer.periodic(const Duration(seconds: 1), (_) {
       hist.add(sent);
-      if (hist.length > 21) hist.removeAt(0);
-      t.speed = (hist.last - hist[max(0, hist.length - 2)]).toDouble();
+      if (hist.length > 16) hist.removeAt(0);
+      t.tickSpeed((hist.last - hist[max(0, hist.length - 2)]).toDouble());
       if (hist.length >= 4) {
         t.peak = max(t.peak, (hist.last - hist[hist.length - 4]) / 3);
       }
       if (t.cancelRequested) {
         why = 'iptal';
-      } else if (sending && hist.length == 21) {
-        final avg = (hist.last - hist.first) / 20;
-        if (avg < max(16 * 1024, t.peak * 0.08)) {
-          why = 'hiz ${(avg / 1024).round()} KB/s';
+      } else if (t.pauseRequested) {
+        why = 'duraklatıldı';
+      } else if (sending) {
+        if (hist.length >= 9 && hist.last == hist[hist.length - 9]) {
+          why = 'veri akmıyor (8 sn)';
+        } else if (hist.length == 16) {
+          final avg = (hist.last - hist.first) / 15;
+          if (avg < max(16 * 1024, t.peak * 0.08)) {
+            why = 'hız ${(avg / 1024).round()} KB/s';
+          }
         }
       }
       if (why != null && !aborted) {
@@ -179,8 +229,9 @@ class Sender {
       sending = false;
       final res = await req.close();
       final body = await utf8.decoder.bind(res).join();
+      if (res.statusCode == 410) throw _Fatal('Alıcı iptal etti', true);
       if (res.statusCode != 200) {
-        throw HttpException('yukleme ${res.statusCode}: $body');
+        throw HttpException('yükleme ${res.statusCode}: $body');
       }
     }();
     unawaited(upload.catchError((Object _) {}));
