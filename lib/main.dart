@@ -1,19 +1,15 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import 'app_state.dart';
 import 'models.dart';
-import 'ui/home_page.dart';
-import 'ui/log_page.dart';
-import 'ui/theme.dart';
-import 'ui/transfers_page.dart';
 
 final navKey = GlobalKey<NavigatorState>();
-final messengerKey = GlobalKey<ScaffoldMessengerState>();
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   final state = AppState();
-  state.onMessage = (m) => messengerKey.currentState?.showSnackBar(SnackBar(content: Text(m)));
   state.onAsk = (from, name, size) async {
     final ctx = navKey.currentState?.overlay?.context;
     if (ctx == null) return false;
@@ -43,112 +39,194 @@ class ZeroLanApp extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
         title: 'Zero-Lan',
         navigatorKey: navKey,
-        scaffoldMessengerKey: messengerKey,
         debugShowCheckedModeBanner: false,
-        theme: buildTheme(),
-        home: Shell(state),
+        theme: ThemeData(
+          useMaterial3: true,
+          colorSchemeSeed: Colors.teal,
+          brightness: Brightness.dark,
+        ),
+        home: HomePage(state),
       );
 }
 
-class Shell extends StatefulWidget {
-  const Shell(this.s, {super.key});
-  final AppState s;
+class HomePage extends StatelessWidget {
+  const HomePage(this.state, {super.key});
+  final AppState state;
 
   @override
-  State<Shell> createState() => _ShellState();
-}
-
-class _ShellState extends State<Shell> {
-  int _i = 0;
-
-  static const _labels = ['Cihazlar', 'Gönderme', 'Alma', 'Günlük'];
-  static const _icons = [
-    Icons.devices_rounded,
-    Icons.upload_rounded,
-    Icons.download_rounded,
-    Icons.receipt_long_rounded,
-  ];
-
-  Widget _icon(int i) {
-    final s = widget.s;
-    final n = i == 1 ? s.openCount(false) : (i == 2 ? s.openCount(true) : 0);
-    final ic = Icon(_icons[i]);
-    return n > 0 ? Badge(label: Text('$n'), child: ic) : ic;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: widget.s,
-      builder: (context, _) {
-        final s = widget.s;
-        if (!s.ready) {
-          return const Scaffold(body: Center(child: CircularProgressIndicator()));
-        }
-        final pages = <Widget>[
-          HomePage(s),
-          TransfersPage(s, incoming: false),
-          TransfersPage(s, incoming: true),
-          LogPage(s),
-        ];
-        final body = Align(
-          alignment: Alignment.topCenter,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 980),
-            child: IndexedStack(index: _i, children: pages),
-          ),
-        );
-        final appBar = AppBar(
-          title: Row(
-            children: [
-              Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(10),
-                  gradient: const LinearGradient(colors: [kAccent, kInfo]),
-                ),
-                child: const Icon(Icons.bolt_rounded, color: Colors.black, size: 20),
-              ),
-              const SizedBox(width: 10),
-              const Text('Zero-Lan', style: TextStyle(fontWeight: FontWeight.w800)),
-            ],
-          ),
-        );
-        final wide = MediaQuery.sizeOf(context).width >= 820;
-        if (wide) {
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: state,
+        builder: (context, _) {
+          if (!state.ready) {
+            return const Scaffold(body: Center(child: CircularProgressIndicator()));
+          }
           return Scaffold(
-            appBar: appBar,
-            body: Row(
+            appBar: AppBar(title: const Text('Zero-Lan')),
+            body: ListView(
+              padding: const EdgeInsets.all(12),
               children: [
-                NavigationRail(
-                  selectedIndex: _i,
-                  labelType: NavigationRailLabelType.all,
-                  onDestinationSelected: (v) => setState(() => _i = v),
-                  destinations: [
-                    for (var i = 0; i < 4; i++)
-                      NavigationRailDestination(icon: _icon(i), label: Text(_labels[i])),
-                  ],
+                _self(),
+                const SizedBox(height: 12),
+                _devices(context),
+                const SizedBox(height: 12),
+                FilledButton.icon(
+                  onPressed: state.selected == null ? null : state.pickAndSend,
+                  icon: const Icon(Icons.upload_file),
+                  label: Text(state.selected == null
+                      ? 'Once bir cihaz secin'
+                      : 'Dosya sec ve ${state.selected!.name} cihazina gonder'),
                 ),
-                const VerticalDivider(width: 1),
-                Expanded(child: body),
+                const SizedBox(height: 16),
+                if (state.transfers.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Center(child: Text('Henuz transfer yok')),
+                  ),
+                for (final t in state.transfers) _tile(t),
               ],
             ),
           );
-        }
-        return Scaffold(
-          appBar: appBar,
-          body: body,
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: _i,
-            onDestinationSelected: (v) => setState(() => _i = v),
-            destinations: [
-              for (var i = 0; i < 4; i++)
-                NavigationDestination(icon: _icon(i), label: _labels[i]),
+        },
+      );
+
+  Widget _self() => Card(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(state.selfName, style: const TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 4),
+              Text('IP: ${state.ips.isEmpty ? '-' : state.ips.join(' · ')}   Port: $kPort'),
+              Text('Kayit klasoru: ${state.receiveDir}'),
+              if (state.status != null)
+                Text(state.status!, style: const TextStyle(color: Colors.redAccent)),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Gelen dosyalari otomatik kabul et'),
+                value: state.autoAccept,
+                onChanged: (v) {
+                  state.autoAccept = v;
+                  state.changed();
+                },
+              ),
             ],
           ),
-        );
-      },
+        ),
+      );
+
+  Widget _devices(BuildContext context) => Card(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text('Cihazlar', style: TextStyle(fontWeight: FontWeight.bold)),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _addIp(context),
+                    icon: const Icon(Icons.add),
+                    label: const Text('IP ile ekle'),
+                  ),
+                ],
+              ),
+              if (state.peers.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 12),
+                  child: Text('Cihaz aranıyor… Bulunamazsa IP ile ekleyin.'),
+                ),
+              for (final p in state.peers.values)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(p.platform == 'android' ? Icons.smartphone : Icons.computer),
+                  title: Text(p.name),
+                  subtitle: Text('${p.ip}:${p.port}'),
+                  trailing: state.selected?.id == p.id
+                      ? const Icon(Icons.check_circle, color: Colors.tealAccent)
+                      : null,
+                  onTap: () {
+                    state.selected = p;
+                    state.changed();
+                  },
+                ),
+            ],
+          ),
+        ),
+      );
+
+  Future<void> _addIp(BuildContext context) async {
+    final ctrl = TextEditingController();
+    final ip = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('IP ile ekle'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(hintText: '192.168.1.20'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Vazgec')),
+          FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Ekle')),
+        ],
+      ),
+    );
+    if (ip == null || ip.trim().isEmpty) return;
+    final err = await state.addManualPeer(ip);
+    if (err != null && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+    }
+  }
+
+  Widget _tile(Transfer t) {
+    final label = switch (t.state) {
+      TState.waiting => 'bekliyor',
+      TState.active => 'aktarılıyor',
+      TState.retrying => 'yeniden bağlanıyor',
+      TState.done => 'tamamlandı',
+      TState.failed => 'hata',
+      TState.canceled => 'iptal',
+    };
+    final running = t.state == TState.active ||
+        t.state == TState.waiting ||
+        t.state == TState.retrying;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text('${t.incoming ? '↓' : '↑'} ${t.name}',
+                      maxLines: 2, overflow: TextOverflow.ellipsis),
+                ),
+                if (!t.incoming && running)
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () {
+                      t.cancelRequested = true;
+                      state.changed();
+                    },
+                  ),
+              ],
+            ),
+            LinearProgressIndicator(value: t.progress),
+            const SizedBox(height: 6),
+            Text('${fmtBytes(t.done)} / ${fmtBytes(t.size)}  •  ${fmtBytes(t.speed)}/s'
+                '${t.incoming && t.state == TState.active ? '  •  disk %${(t.diskShare * 100).round()}' : ''}'),
+            Text('${t.peerName} • $label'
+                '${t.retries > 0 ? ' • yeniden bağlanma: ${t.retries}' : ''}'),
+            if (t.note.isNotEmpty)
+              Text(t.note, style: const TextStyle(fontSize: 12, color: Colors.white70)),
+          ],
+        ),
+      ),
     );
   }
 }
