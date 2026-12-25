@@ -39,7 +39,7 @@ class AppState extends ChangeNotifier {
   bool _pumping = false;
 
   void changed() => notifyListeners();
-
+  bool get hasCustomFolder => (Storage.customDir ?? '').isNotEmpty;
   void message(String m) => onMessage?.call(m);
 
   void log(String m) {
