@@ -13,11 +13,19 @@ PERMS = [
 
 MAIN_ACTIVITY = '''package __PKG__
 
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
+import android.os.StatFs
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -34,6 +42,64 @@ class MainActivity : FlutterActivity() {
                         "stop" -> {
                             stopService(i)
                             result.success(null)
+                        }
+                        "keepScreen" -> {
+                            val on = call.argument<Boolean>("on") ?: false
+                            runOnUiThread {
+                                if (on) {
+                                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                } else {
+                                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                }
+                            }
+                            result.success(null)
+                        }
+                        "freeSpace" -> {
+                            val path = call.argument<String>("path") ?: "/storage/emulated/0"
+                            var target = File(path)
+                            while (!target.exists() && target.parentFile != null) {
+                                target = target.parentFile!!
+                            }
+                            val stat = StatFs(target.absolutePath)
+                            result.success(mapOf(
+                                "free" to stat.availableBytes,
+                                "total" to stat.totalBytes
+                            ))
+                        }
+                        "sysinfo" -> {
+                            val map = mutableMapOf<String, Any>()
+                            try {
+                                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                                @Suppress("DEPRECATION")
+                                val info = wm.connectionInfo
+                                if (info != null) {
+                                    map["linkMbps"] = info.linkSpeed
+                                    map["rssi"] = info.rssi
+                                    map["freqMHz"] = info.frequency
+                                    if (Build.VERSION.SDK_INT >= 29) {
+                                        map["rxMbps"] = info.rxLinkSpeedMbps
+                                    }
+                                }
+                            } catch (_: Exception) {}
+
+                            try {
+                                val bm = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                                val temp = bm?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
+                                if (temp > 0) {
+                                    map["battTempC"] = temp / 10.0
+                                }
+                            } catch (_: Exception) {}
+
+                            try {
+                                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                                map["screenOn"] = pm.isInteractive
+                                map["powerSave"] = pm.isPowerSaveMode
+                                if (Build.VERSION.SDK_INT >= 29) {
+                                    map["thermal"] = pm.currentThermalStatus
+                                }
+                            } catch (_: Exception) {}
+
+                            result.success(map)
                         }
                         else -> result.notImplemented()
                     }
@@ -124,7 +190,6 @@ class TransferService : Service() {
 }
 '''
 
-# Tum eklentileri compileSdk 36'ya zorlar (AAR metadata hatasini cozer).
 GRADLE_KTS_FIX = '''// zerolan-compilesdk
 subprojects {
     val zlFix = Action<Project> {
@@ -174,7 +239,6 @@ def patch_gradle():
     raise SystemExit('android/build.gradle(.kts) bulunamadi')
 
 
-# --- Manifest ---
 with open(MANIFEST, encoding='utf-8') as f:
     m = f.read()
 
@@ -192,24 +256,3 @@ if 'TransferService' not in m:
         '</application>',
         '    <service android:name=".TransferService" android:exported="false" '
         'android:foregroundServiceType="dataSync"/>\n    </application>', 1)
-    with open(MANIFEST, 'w', encoding='utf-8') as f:
-        f.write(m)
-
-# --- Kotlin ---
-mains = glob.glob('android/app/src/main/kotlin/**/MainActivity.kt', recursive=True)
-if not mains:
-    raise SystemExit('MainActivity.kt bulunamadi')
-main_path = mains[0]
-with open(main_path, encoding='utf-8') as f:
-    pkg = re.search(r'^package\s+([\w.]+)', f.read(), re.M).group(1)
-
-with open(main_path, 'w', encoding='utf-8') as f:
-    f.write(MAIN_ACTIVITY.replace('__PKG__', pkg))
-service_path = main_path.replace('MainActivity.kt', 'TransferService.kt')
-with open(service_path, 'w', encoding='utf-8') as f:
-    f.write(SERVICE.replace('__PKG__', pkg))
-
-# --- Gradle ---
-patch_gradle()
-
-print('Android yamasi uygulandi:', pkg)
