@@ -11,7 +11,7 @@ PERMS = [
     'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS', 'MANAGE_EXTERNAL_STORAGE',
 ]
 
-MAIN_ACTIVITY = '''package __PKG__
+MAIN_ACTIVITY = """package __PKG__
 
 import android.content.Context
 import android.content.Intent
@@ -109,9 +109,9 @@ class MainActivity : FlutterActivity() {
             }
     }
 }
-'''
+"""
 
-SERVICE = '''package __PKG__
+SERVICE = """package __PKG__
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -188,9 +188,9 @@ class TransferService : Service() {
         super.onDestroy()
     }
 }
-'''
+"""
 
-GRADLE_KTS_FIX = '''// zerolan-compilesdk
+GRADLE_KTS_FIX = """// zerolan-compilesdk
 subprojects {
     val zlFix = Action<Project> {
         if (name != "app") {
@@ -200,9 +200,9 @@ subprojects {
     if (state.executed) zlFix.execute(this) else afterEvaluate(zlFix)
 }
 
-'''
+"""
 
-GRADLE_GROOVY_FIX = '''// zerolan-compilesdk
+GRADLE_GROOVY_FIX = """// zerolan-compilesdk
 subprojects {
     def zlFix = { p ->
         if (p.name != 'app' && p.hasProperty('android')) {
@@ -216,7 +216,7 @@ subprojects {
     }
 }
 
-'''
+"""
 
 
 def patch_gradle():
