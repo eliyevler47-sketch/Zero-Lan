@@ -137,7 +137,7 @@ class HomePage extends StatelessWidget {
                     style: const TextStyle(fontSize: 13)),
               ),
               TextButton(onPressed: s.chooseFolder, child: const Text('Değiştir')),
-              if (Storage_hasCustom)
+              if (s.hasCustomFolder)
                 IconButton(
                   tooltip: 'Varsayılana dön',
                   icon: const Icon(Icons.restart_alt_rounded, size: 20),
@@ -175,10 +175,6 @@ class HomePage extends StatelessWidget {
       ),
     );
   }
-
-  // ignore: non_constant_identifier_names
-  bool get Storage_hasCustom => s.hasCustomFolder;
-
   Widget _peerCard(Peer p) {
     final sel = s.selected?.id == p.id;
     return Padding(
