@@ -137,7 +137,7 @@ class HomePage extends StatelessWidget {
                     style: const TextStyle(fontSize: 13)),
               ),
               TextButton(onPressed: s.chooseFolder, child: const Text('Değiştir')),
-              if (s.hasCustomFolder)
+              if (Storage_hasCustom)
                 IconButton(
                   tooltip: 'Varsayılana dön',
                   icon: const Icon(Icons.restart_alt_rounded, size: 20),
@@ -151,15 +151,6 @@ class HomePage extends StatelessWidget {
             value: s.autoAccept,
             onChanged: s.setAutoAccept,
           ),
-          if (android)
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Aktarım sırasında ekranı açık tut'),
-              subtitle: const Text('Wi-Fi güç tasarrufunu engeller',
-                  style: TextStyle(fontSize: 12, color: kMuted)),
-              value: s.keepScreenOn,
-              onChanged: s.setKeepScreen,
-            ),
           Row(
             children: [
               const Icon(Icons.speed_rounded, size: 18, color: kMuted),
@@ -173,9 +164,7 @@ class HomePage extends StatelessWidget {
                   DropdownMenuItem(value: 10, child: Text('10 MB/s')),
                   DropdownMenuItem(value: 8, child: Text('8 MB/s')),
                   DropdownMenuItem(value: 6, child: Text('6 MB/s')),
-                  DropdownMenuItem(value: 5, child: Text('5 MB/s')),
                   DropdownMenuItem(value: 4, child: Text('4 MB/s')),
-                  DropdownMenuItem(value: 3, child: Text('3 MB/s')),
                   DropdownMenuItem(value: 2, child: Text('2 MB/s')),
                 ],
                 onChanged: (v) => s.setSpeedLimit(v ?? 0),
@@ -186,6 +175,9 @@ class HomePage extends StatelessWidget {
       ),
     );
   }
+
+  // ignore: non_constant_identifier_names
+  bool get Storage_hasCustom => s.hasCustomFolder;
 
   Widget _peerCard(Peer p) {
     final sel = s.selected?.id == p.id;
