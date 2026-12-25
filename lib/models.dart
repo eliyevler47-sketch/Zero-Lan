@@ -20,9 +20,7 @@ class Peer {
       Uri(scheme: 'http', host: ip, port: port, path: path, queryParameters: q);
 }
 
-enum TState { queued, waiting, active, retrying, paused, done, failed, canceled }
-
-enum TFilter { all, running, completed, stopped }
+enum TState { waiting, active, retrying, done, failed, canceled }
 
 class Transfer {
   Transfer({
@@ -31,69 +29,21 @@ class Transfer {
     required this.size,
     required this.incoming,
     required this.peerName,
-    this.peer,
-    this.path,
-    this.tempCopy = false,
-  }) : createdAt = DateTime.now();
+  });
 
   final String id, name, peerName;
   final int size;
   final bool incoming;
-  final Peer? peer; // gönderimde hedef cihaz
-  final String? path; // gönderimde kaynak dosya
-  final bool tempCopy; // Android picker'ın cache kopyası mı
-  final DateTime createdAt;
-  DateTime? finishedAt;
-
   int done = 0;
-  TState state = TState.queued;
+  TState state = TState.waiting;
   String note = '';
-  String? savedPath;
-  double speed = 0; // bayt/sn (1 sn'lik)
-  double smoothSpeed = 0; // kalan süre tahmini için yumuşatılmış hız
-  double peak = 0;
+  double speed = 0; // bayt/sn
+  double peak = 0; // bu transferdeki en yuksek hiz (gonderici)
+  double diskShare = 0; // 0..1: zamanin ne kadari diske yazmada gecti (alici)
   int retries = 0;
   bool cancelRequested = false;
-  bool pauseRequested = false;
 
-  bool get finished =>
-      state == TState.done || state == TState.failed || state == TState.canceled;
-
-  double get progress =>
-      size == 0 ? 1 : (done / size).clamp(0.0, 1.0).toDouble();
-
-  /// Sıralama: aktif en üstte, tamamlanan / hatalı / iptal en altta.
-  int get rank => switch (state) {
-        TState.active => 0,
-        TState.retrying => 1,
-        TState.waiting => 2,
-        TState.queued => 3,
-        TState.paused => 4,
-        TState.done => 5,
-        TState.failed => 6,
-        TState.canceled => 7,
-      };
-
-  void mark(TState s, [String? n]) {
-    state = s;
-    if (n != null) note = n;
-    if (s != TState.active) speed = 0;
-    if (finished) {
-      finishedAt ??= DateTime.now();
-      smoothSpeed = 0;
-    }
-  }
-
-  void tickSpeed(double sp) {
-    speed = sp;
-    smoothSpeed = smoothSpeed == 0 ? sp : smoothSpeed * 0.85 + sp * 0.15;
-  }
-
-  String get etaText {
-    if (state != TState.active) return '—';
-    if (smoothSpeed < 2048) return 'hesaplanıyor…';
-    return fmtDuration(((size - done) / smoothSpeed).ceil());
-  }
+  double get progress => size == 0 ? 1 : (done / size).clamp(0.0, 1.0).toDouble();
 }
 
 String fmtBytes(num b) {
@@ -105,10 +55,4 @@ String fmtBytes(num b) {
     i++;
   }
   return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${u[i]}';
-}
-
-String fmtDuration(int s) {
-  if (s < 60) return '$s sn';
-  if (s < 3600) return '${s ~/ 60} dk ${s % 60} sn';
-  return '${s ~/ 3600} sa ${(s % 3600) ~/ 60} dk';
 }
