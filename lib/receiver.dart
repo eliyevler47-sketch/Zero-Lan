@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -8,10 +7,8 @@ import 'app_state.dart';
 import 'models.dart';
 import 'storage.dart';
 
-const _writeBlock = 1 << 20; // diske 1 MiB'lık bloklarla yaz
-const _highWater = 64 << 20; // bellek kuyruğu bu kadar dolarsa sokete dur de
-const _lowWater = 24 << 20; // bu seviyenin altına inince devam et
-const _flushEvery = 32 << 20; // her 32 MiB'da fsync
+const _writeChunk = 1 << 20; // 1 MiB'lik bloklarla yaz
+const _flushEvery = 32 << 20; // her 32 MiB'da fsync (dirty-page birikmesini onler)
 final _idRe = RegExp(r'^[a-f0-9]{8,64}$');
 
 class _Session {
@@ -28,15 +25,13 @@ class _Active {
   int pos;
   String? error;
   final done = Completer<void>();
+  final _wait = Completer<void>();
   StreamSubscription<List<int>>? _sub;
-  bool _inputDone = false;
-  void Function()? _check;
 
   void abort(String why) {
     error ??= why;
     _sub?.cancel();
-    _inputDone = true;
-    _check?.call();
+    if (!_wait.isCompleted) _wait.complete();
   }
 
   Future<void> run(HttpRequest r, File part, Transfer t, AppState app) async {
@@ -44,106 +39,85 @@ class _Active {
     Timer? idle;
     Timer? tick;
     try {
-      final queue = Queue<Uint8List>();
-      var queued = 0;
-      var writing = false;
-      var paused = false;
+      final buf = BytesBuilder(copy: false);
+      var lastData = DateTime.now();
       var sinceFlush = 0;
-      var lastAct = DateTime.now();
-      var writeStart = DateTime.now();
+      var diskUs = 0;
       var lastPos = pos;
-      final fin = Completer<void>();
-      t.smoothSpeed = 0;
+      var lastDisk = 0;
+      var lastClockUs = 0;
+      final clock = Stopwatch()..start();
+      Future<void>? inflight;
 
-      void maybeFinish() {
-        if (_inputDone && queue.isEmpty && !writing && !fin.isCompleted) {
-          fin.complete();
+      Future<void> flushBuf() async {
+        if (buf.isEmpty) return;
+        final data = buf.takeBytes();
+        final w = Stopwatch()..start();
+        await f.writeFrom(data);
+        pos += data.length;
+        sinceFlush += data.length;
+        if (sinceFlush >= _flushEvery) {
+          await f.flush();
+          sinceFlush = 0;
         }
-      }
-
-      _check = maybeFinish;
-
-      Future<void> writer() async {
-        writing = true;
-        try {
-          while (queue.isNotEmpty) {
-            final bb = BytesBuilder(copy: false);
-            while (queue.isNotEmpty && bb.length < _writeBlock) {
-              bb.add(queue.removeFirst());
-            }
-            final data = bb.takeBytes();
-            writeStart = DateTime.now();
-            await f.writeFrom(data);
-            pos += data.length;
-            queued -= data.length;
-            sinceFlush += data.length;
-            if (sinceFlush >= _flushEvery) {
-              await f.flush();
-              sinceFlush = 0;
-            }
-            lastAct = DateTime.now();
-            t.done = pos;
-            if (t.note.startsWith('Depolama')) t.note = '';
-            if (paused && queued <= _lowWater) {
-              paused = false;
-              _sub?.resume();
-            }
-          }
-        } catch (e) {
-          error ??= '$e';
-          queue.clear();
-          queued = 0;
-          _inputDone = true;
-          _sub?.cancel();
-        } finally {
-          writing = false;
-          maybeFinish();
-        }
+        diskUs += w.elapsedMicroseconds;
+        t.done = pos;
       }
 
       tick = Timer.periodic(const Duration(seconds: 1), (_) {
-        t.tickSpeed((pos - lastPos).toDouble());
+        final us = clock.elapsedMicroseconds;
+        final span = us - lastClockUs;
+        if (span <= 0) return;
+        t.speed = (pos - lastPos) / (span / 1e6);
+        t.diskShare = ((diskUs - lastDisk) / span).clamp(0.0, 1.0).toDouble();
         lastPos = pos;
+        lastDisk = diskUs;
+        lastClockUs = us;
         app.changed();
       });
 
       idle = Timer.periodic(const Duration(seconds: 3), (_) {
-        final now = DateTime.now();
-        if (now.difference(lastAct) > const Duration(seconds: 45)) {
-          abort('zaman aşımı');
-        }
-        if (writing && now.difference(writeStart) > const Duration(seconds: 10)) {
-          t.note = 'Depolama yazması ${now.difference(writeStart).inSeconds} sn gecikti';
+        if (DateTime.now().difference(lastData) > const Duration(seconds: 45)) {
+          abort('zaman asimi');
         }
       });
 
       _sub = r.listen(
         (chunk) {
-          final c = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
-          lastAct = DateTime.now();
-          queue.add(c);
-          queued += c.length;
-          if (!writing) unawaited(writer());
-          if (!paused && queued >= _highWater) {
-            paused = true;
-            _sub?.pause();
+          lastData = DateTime.now();
+          buf.add(chunk);
+          if (buf.length >= _writeChunk) {
+            final s = _sub!;
+            s.pause(); // geri basinc: yazma bitene kadar soketten okuma
+            inflight = flushBuf().then((_) {
+              lastData = DateTime.now();
+              if (!_wait.isCompleted) s.resume();
+            }).catchError((Object e) {
+              error ??= '$e';
+              if (!_wait.isCompleted) _wait.complete();
+            });
           }
         },
         onDone: () {
-          _inputDone = true;
-          maybeFinish();
+          if (!_wait.isCompleted) _wait.complete();
         },
         onError: (Object e) {
           error ??= '$e';
-          _inputDone = true;
-          maybeFinish();
+          if (!_wait.isCompleted) _wait.complete();
         },
         cancelOnError: true,
       );
 
-      await fin.future;
+      await _wait.future;
+      try {
+        await inflight;
+      } catch (_) {}
+      try {
+        await flushBuf(); // alinmis ama yazilmamis veri kaybolmasin
+      } catch (e) {
+        error ??= '$e';
+      }
     } finally {
-      _check = null;
       idle?.cancel();
       tick?.cancel();
       try {
@@ -159,7 +133,6 @@ class Receiver {
   final AppState app;
   HttpServer? _server;
   final _sessions = <String, _Session>{};
-  final _canceled = <String, DateTime>{};
 
   Future<void> start() async {
     final s = await HttpServer.bind(InternetAddress.anyIPv4, kPort, shared: true);
@@ -183,14 +156,8 @@ class Receiver {
     await r.response.close();
   }
 
-  bool _takeCanceled(String id) {
-    final at = _canceled.remove(id);
-    return at != null && DateTime.now().difference(at) < const Duration(minutes: 2);
-  }
-
   Future<void> _route(HttpRequest r) async {
     final seg = r.uri.pathSegments;
-    if (r.method == 'GET' && r.uri.path == '/') return _statusPage(r);
     if (r.method == 'GET' && seg.length == 1 && seg[0] == 'info') {
       return _json(r, 200, app.selfInfo());
     }
@@ -204,36 +171,16 @@ class Receiver {
       return _complete(r, seg[1]);
     }
     if (r.method == 'POST' && seg.length == 2 && seg[0] == 'cancel') {
-      return _senderCancel(r, seg[1]);
+      return _cancel(r, seg[1]);
     }
-    return _json(r, 404, {'error': 'bulunamadı'});
-  }
-
-  /// Tarayıcıdan canlı durum: http://CİHAZ_IP:53318/
-  Future<void> _statusPage(HttpRequest r) async {
-    const esc = HtmlEscape();
-    final b = StringBuffer(
-        '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="2">'
-        '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<title>Zero-Lan</title><body style="font-family:sans-serif;background:#0b1114;color:#e6f1f0;padding:16px">'
-        '<h2>Zero-Lan • ${esc.convert(app.selfName)}</h2><p>Alıcı çalışıyor.</p>');
-    for (final t in app.transfers.where((t) => t.incoming && !t.finished)) {
-      b.write('<p><b>${esc.convert(t.name)}</b><br>'
-          '%${(t.progress * 100).toStringAsFixed(1)} • ${fmtBytes(t.done)} / ${fmtBytes(t.size)} • '
-          '${fmtBytes(t.speed)}/sn • ${esc.convert(t.state.name)}<br>'
-          '<small>${esc.convert(t.note)}</small></p>');
-    }
-    r.response.headers.contentType = ContentType.html;
-    r.response.write(b.toString());
-    await r.response.close();
+    return _json(r, 404, {'error': 'bulunamadi'});
   }
 
   Future<void> _prepare(HttpRequest r) async {
     final m = jsonDecode(await utf8.decoder.bind(r).join()) as Map<String, dynamic>;
     final id = m['id'].toString();
     final size = (m['size'] as num).toInt();
-    if (!_idRe.hasMatch(id) || size < 0) return _json(r, 400, {'error': 'geçersiz'});
-    if (_takeCanceled(id)) return _json(r, 410, {'error': 'alıcı iptal etti'});
+    if (!_idRe.hasMatch(id) || size < 0) return _json(r, 400, {'error': 'gecersiz'});
     var s = _sessions[id];
     if (s == null) {
       final from = (m['from'] ?? 'Cihaz').toString();
@@ -244,27 +191,26 @@ class Receiver {
       final dir = await Storage.receiveDir();
       final part = File('${dir.path}${Platform.pathSeparator}$name.$id.zlpart');
       final t = Transfer(id: id, name: name, size: size, incoming: true, peerName: from);
-      t.mark(TState.waiting, 'gönderen bekleniyor');
       s = _Session(id, name, size, part, t);
       _sessions[id] = s;
       app.addTransfer(t);
-      app.log('Gelen dosya: $name (${fmtBytes(size)}) ← $from');
     }
     final got = await s.part.exists() ? await s.part.length() : 0;
-    s.t.done = got;
-    if (s.t.state != TState.active) s.t.mark(TState.waiting);
+    s.t
+      ..done = got
+      ..state = TState.waiting;
     app.changed();
     await _json(r, 200, {'received': got});
   }
 
   Future<void> _upload(HttpRequest r, String id) async {
     final s = _sessions[id];
-    if (s == null) return _json(r, 404, {'error': 'önce prepare gerekli'});
+    if (s == null) return _json(r, 404, {'error': 'once prepare gerekli'});
     final offset = int.tryParse(r.uri.queryParameters['offset'] ?? '') ?? -1;
 
     final prev = s.active;
     if (prev != null) {
-      prev.abort('yeni bağlantı');
+      prev.abort('yeni baglanti');
       await prev.done.future.timeout(const Duration(seconds: 15), onTimeout: () {});
     }
 
@@ -276,8 +222,9 @@ class Receiver {
 
     final a = _Active(have);
     s.active = a;
-    s.t.mark(TState.active, '');
-    app.log('Alma başladı: ${s.name} @ ${fmtBytes(have)}');
+    s.t
+      ..state = TState.active
+      ..note = '';
     app.changed();
     try {
       await a.run(r, s.part, s.t, app);
@@ -288,10 +235,10 @@ class Receiver {
       if (identical(s.active, a)) s.active = null;
     }
     if (a.error != null) {
-      if (_sessions[id] == s && !s.t.finished) {
-        s.t.mark(TState.waiting, 'bağlantı kesildi, devam bekleniyor');
-      }
-      app.log('Alma kesildi: ${s.name} @ ${fmtBytes(a.pos)} (${a.error})');
+      s.t
+        ..state = TState.waiting
+        ..speed = 0
+        ..note = 'baglanti kesildi, devam bekleniyor';
       app.changed();
     }
     try {
@@ -304,7 +251,7 @@ class Receiver {
     if (s == null) return _json(r, 404, {'error': 'oturum yok'});
     final a = s.active;
     if (a != null) {
-      a.abort('tamamlandı');
+      a.abort('tamamlandi');
       await a.done.future.timeout(const Duration(seconds: 15), onTimeout: () {});
     }
     final len = await s.part.exists() ? await s.part.length() : 0;
@@ -313,16 +260,15 @@ class Receiver {
     await s.part.rename(dest.path);
     s.t
       ..done = s.size
-      ..savedPath = dest.path
-      ..mark(TState.done, 'Kaydedildi');
+      ..speed = 0
+      ..state = TState.done
+      ..note = dest.path;
     _sessions.remove(id);
-    app.log('Alma tamamlandı: ${dest.path}');
     app.changed();
     await _json(r, 200, {'saved': dest.path});
   }
 
-  /// Gönderen iptal etti.
-  Future<void> _senderCancel(HttpRequest r, String id) async {
+  Future<void> _cancel(HttpRequest r, String id) async {
     final s = _sessions.remove(id);
     if (s != null) {
       final a = s.active;
@@ -333,29 +279,12 @@ class Receiver {
       try {
         if (await s.part.exists()) await s.part.delete();
       } catch (_) {}
-      s.t.mark(TState.canceled, 'gönderen iptal etti');
-      app.log('Gönderen iptal etti: ${s.name}');
+      s.t
+        ..state = TState.canceled
+        ..speed = 0
+        ..note = 'gonderen iptal etti';
       app.changed();
     }
     await _json(r, 200, {'ok': true});
-  }
-
-  /// Alıcı (kullanıcı) iptal etti.
-  Future<void> cancelIncoming(Transfer t) async {
-    _canceled[t.id] = DateTime.now();
-    final s = _sessions.remove(t.id);
-    if (s != null) {
-      final a = s.active;
-      if (a != null) {
-        a.abort('iptal');
-        await a.done.future.timeout(const Duration(seconds: 15), onTimeout: () {});
-      }
-      try {
-        if (await s.part.exists()) await s.part.delete();
-      } catch (_) {}
-    }
-    t.mark(TState.canceled, 'iptal edildi');
-    app.log('Alma iptal edildi: ${t.name}');
-    app.changed();
   }
 }
