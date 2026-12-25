@@ -18,4 +18,31 @@ class Native {
       await _ch.invokeMethod('stop');
     } catch (_) {}
   }
+
+  static Future<Map<String, dynamic>> sysinfo() async {
+    if (!Platform.isAndroid) return const <String, dynamic>{};
+    try {
+      final r = await _ch.invokeMapMethod<String, dynamic>('sysinfo');
+      return r ?? const <String, dynamic>{};
+    } catch (_) {
+      return const <String, dynamic>{};
+    }
+  }
+
+  static Future<Map<String, dynamic>> freeSpace(String path) async {
+    if (!Platform.isAndroid) return const <String, dynamic>{};
+    try {
+      final r = await _ch.invokeMapMethod<String, dynamic>('freeSpace', {'path': path});
+      return r ?? const <String, dynamic>{};
+    } catch (_) {
+      return const <String, dynamic>{};
+    }
+  }
+
+  static Future<void> keepScreen(bool on) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod('keepScreen', {'on': on});
+    } catch (_) {}
+  }
 }
