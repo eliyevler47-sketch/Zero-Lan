@@ -2,13 +2,16 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
 import 'app_state.dart';
+import 'diag.dart';
 import 'models.dart';
 
-const _readChunk = 256 << 10;
+const _readChunk = 128 << 10;
+const _idleLimit = 20;
 
 class _Fatal implements Exception {
   _Fatal(this.msg, [this.canceled = false]);
@@ -21,6 +24,12 @@ class _Stall implements Exception {
   final String why;
 }
 
+class _TxStats {
+  int readUs = 0;
+  int blockUs = 0;
+  int throttleUs = 0;
+}
+
 class Sender {
   Sender(this.app);
   final AppState app;
@@ -30,7 +39,6 @@ class Sender {
     final file = File(path);
     final size = await file.length();
     final mtime = (await file.stat()).modified.millisecondsSinceEpoch;
-    // Kararlı kimlik: uygulama yeniden açılsa bile aynı dosya kaldığı yerden devam eder.
     final id = md5
         .convert(utf8.encode('${app.selfId}|${peer.id}|$name|$size|$mtime'))
         .toString();
@@ -62,7 +70,6 @@ class Sender {
     app.changed();
   }
 
-  /// Tamamlanana, hata verene, iptal edilene veya duraklatılana kadar çalışır.
   Future<void> run(Peer peer, Transfer t) async {
     final file = File(t.path!);
     final client = HttpClient()
@@ -141,17 +148,29 @@ class Sender {
     return ((jsonDecode(body) as Map<String, dynamic>)['received'] as num).toInt();
   }
 
-  Stream<List<int>> _chunks(File f, int start) async* {
+  Stream<List<int>> _chunks(File f, int start, _TxStats st) async* {
     final raf = await f.open();
     final clock = Stopwatch()..start();
+    final rs = Stopwatch();
+    final ys = Stopwatch();
     var counted = 0;
     var lastLimit = app.speedLimitMB;
     try {
       await raf.setPosition(start);
       while (true) {
+        rs
+          ..reset()
+          ..start();
         final b = await raf.read(_readChunk);
+        rs.stop();
+        st.readUs += rs.elapsedMicroseconds;
         if (b.isEmpty) break;
+        ys
+          ..reset()
+          ..start();
         yield b;
+        ys.stop();
+        st.blockUs += ys.elapsedMicroseconds;
         final limitMB = app.speedLimitMB;
         if (limitMB != lastLimit) {
           lastLimit = limitMB;
@@ -162,7 +181,10 @@ class Sender {
           counted += b.length;
           final due = (counted * 1e6 / (limitMB * 1048576)).round();
           final wait = due - clock.elapsedMicroseconds;
-          if (wait > 2000) await Future<void>.delayed(Duration(microseconds: wait));
+          if (wait > 2000) {
+            await Future<void>.delayed(Duration(microseconds: wait));
+            st.throttleUs += wait;
+          }
         }
       }
     } finally {
@@ -178,35 +200,36 @@ class Sender {
     t.mark(TState.active, '');
     t.smoothSpeed = 0;
     app.changed();
+    Diag.tcpDelta();
 
+    final st = _TxStats();
     var sent = offset;
     var sending = true;
     var aborted = false;
+    var idle = 0;
+    var sec = 0;
+    var lastTick = offset;
+    var lastSent = offset;
+    var lastMs = 0;
+    var lastRead = 0;
+    var lastBlock = 0;
+    var lastThr = 0;
     String? why;
-    final hist = <int>[offset];
+    final clock = Stopwatch()..start();
     final stall = Completer<void>();
 
-    // Bekçi: veri akmıyorsa veya hız çökmüşse bağlantıyı kes, kaldığı yerden devam et.
     final timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      hist.add(sent);
-      if (hist.length > 16) hist.removeAt(0);
-      t.tickSpeed((hist.last - hist[max(0, hist.length - 2)]).toDouble());
-      if (hist.length >= 4) {
-        t.peak = max(t.peak, (hist.last - hist[hist.length - 4]) / 3);
-      }
+      sec++;
+      final speed = (sent - lastTick).toDouble();
+      lastTick = sent;
+      t.tickSpeed(speed);
+      idle = speed == 0 ? idle + 1 : 0;
       if (t.cancelRequested) {
         why = 'iptal';
       } else if (t.pauseRequested) {
         why = 'duraklatıldı';
-      } else if (sending) {
-        if (hist.length >= 9 && hist.last == hist[hist.length - 9]) {
-          why = 'veri akmıyor (8 sn)';
-        } else if (hist.length == 16) {
-          final avg = (hist.last - hist.first) / 15;
-          if (avg < max(16 * 1024, t.peak * 0.08)) {
-            why = 'hız ${(avg / 1024).round()} KB/s';
-          }
-        }
+      } else if (sending && idle >= _idleLimit) {
+        why = 'veri akmıyor ($_idleLimit sn)';
       }
       if (why != null && !aborted) {
         aborted = true;
@@ -214,20 +237,36 @@ class Sender {
           req.abort();
         } catch (_) {}
         if (!stall.isCompleted) stall.complete();
-      } else {
-        app.changed();
+        return;
       }
+      if (sec % 5 == 0) {
+        final ms = clock.elapsedMilliseconds;
+        final span = (ms - lastMs).toDouble();
+        if (span > 0) {
+          final rate = (sent - lastSent) * 1000 / span;
+          final rd = (st.readUs - lastRead) / 1000 / span;
+          final bl = (st.blockUs - lastBlock) / 1000 / span;
+          final th = (st.throttleUs - lastThr) / 1000 / span;
+          unawaited(app.diagTx(peer: p, t: t, rate: rate, rd: rd, bl: bl, th: th));
+        }
+        lastSent = sent;
+        lastMs = ms;
+        lastRead = st.readUs;
+        lastBlock = st.blockUs;
+        lastThr = st.throttleUs;
+      }
+      app.changed();
     });
 
     final upload = () async {
-      final stream = _chunks(f, offset).map((b) {
+      final stream = _chunks(f, offset, st).map((b) {
         sent += b.length;
         t.done = sent;
         return b;
       });
       await req.addStream(stream);
       sending = false;
-      final res = await req.close();
+      final res = await req.close().timeout(const Duration(minutes: 10));
       final body = await utf8.decoder.bind(res).join();
       if (res.statusCode == 410) throw _Fatal('Alıcı iptal etti', true);
       if (res.statusCode != 200) {
@@ -251,7 +290,7 @@ class Sender {
 
   Future<void> _complete(HttpClient c, Peer p, Transfer t) async {
     final req = await c.postUrl(p.url('/complete/${t.id}'));
-    final res = await req.close();
+    final res = await req.close().timeout(const Duration(minutes: 2));
     await res.drain<void>();
     if (res.statusCode != 200) throw HttpException('complete ${res.statusCode}');
   }
@@ -263,4 +302,27 @@ class Sender {
       await res.drain<void>();
     } catch (_) {}
   }
-}
+
+  Future<void> speedTest(
+    Peer peer,
+    int totalBytes,
+    int streams, {
+    required bool Function() cancelled,
+    required void Function(String) info,
+  }) async {
+    final per = totalBytes ~/ streams;
+    final block = Uint8List(1 << 18);
+    final rnd = Random();
+    for (var i = 0; i < block.length; i++) {
+      block[i] = rnd.nextInt(256);
+    }
+    var sent = 0;
+    var lastB = 0;
+    var lastMs = 0;
+    final rates = <double>[];
+    final sw = Stopwatch()..start();
+    Diag.tcpDelta();
+    final timer = Timer.periodic(const Duration(seconds: 5), (_) {
+      final ms = sw.elapsedMilliseconds;
+      final span = ms - lastMs;
+      if (span <= 0) return;
