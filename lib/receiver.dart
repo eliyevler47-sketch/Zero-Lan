@@ -9,7 +9,7 @@ import 'models.dart';
 import 'storage.dart';
 
 const _writeBlock = 1 << 20; // diske 1 MiB'lık bloklarla yaz
-const _flushEvery = 32 << 20; // her 32 MiB'da fsync
+const _flushEvery = 128 << 20; // her 128 MiB'da fsync
 final _idRe = RegExp(r'^[a-f0-9]{8,64}$');
 
 class _Session {
@@ -39,9 +39,9 @@ class _Active {
 
   Future<void> run(HttpRequest r, File part, Transfer t, AppState app) async {
     final f = await part.open(mode: FileMode.append);
-    // Telefonda 64 MiB, PC'de (az RAM'li olabilir) 32 MiB bellek kuyruğu.
-    final high = Platform.isAndroid ? (64 << 20) : (32 << 20);
-    final low = Platform.isAndroid ? (24 << 20) : (12 << 20);
+    // Telefonda 64 MiB, PC'de (düşük RAM) 16 MiB bellek kuyruğu.
+    final high = Platform.isAndroid ? (64 << 20) : (16 << 20);
+    final low = Platform.isAndroid ? (24 << 20) : (8 << 20);
     Timer? idle;
     Timer? tick;
     try {
@@ -110,7 +110,6 @@ class _Active {
 
       idle = Timer.periodic(const Duration(seconds: 3), (_) {
         final now = DateTime.now();
-        // Gönderen disk yavaş okuyorsa veri seyrek gelir; erken kesme.
         if (now.difference(lastAct) > const Duration(seconds: 180)) {
           abort('zaman aşımı');
         }
@@ -214,7 +213,6 @@ class Receiver {
     return _json(r, 404, {'error': 'bulunamadı'});
   }
 
-  /// Ağ testi: gelen veriyi diske yazmadan sayıp atar.
   Future<void> _netTest(HttpRequest r) async {
     var n = 0;
     await for (final c in r) {
@@ -223,7 +221,6 @@ class Receiver {
     await _json(r, 200, {'bytes': n});
   }
 
-  /// Tarayıcıdan canlı durum: http://CİHAZ_IP:53318/
   Future<void> _statusPage(HttpRequest r) async {
     const esc = HtmlEscape();
     final b = StringBuffer(
@@ -335,7 +332,6 @@ class Receiver {
     await _json(r, 200, {'saved': dest.path});
   }
 
-  /// Gönderen iptal etti.
   Future<void> _senderCancel(HttpRequest r, String id) async {
     final s = _sessions.remove(id);
     if (s != null) {
@@ -354,7 +350,6 @@ class Receiver {
     await _json(r, 200, {'ok': true});
   }
 
-  /// Alıcı (kullanıcı) iptal etti.
   Future<void> cancelIncoming(Transfer t) async {
     _canceled[t.id] = DateTime.now();
     final s = _sessions.remove(t.id);
