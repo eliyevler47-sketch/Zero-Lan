@@ -32,7 +32,6 @@ class Sender {
     final file = File(path);
     final size = await file.length();
     final mtime = (await file.stat()).modified.millisecondsSinceEpoch;
-    // Kararlı kimlik: uygulama yeniden açılsa bile aynı dosya kaldığı yerden devam eder.
     final id = md5
         .convert(utf8.encode('${app.selfId}|${peer.id}|$name|$size|$mtime'))
         .toString();
@@ -64,12 +63,11 @@ class Sender {
     app.changed();
   }
 
-  /// Tamamlanana, hata verene, iptal edilene veya duraklatılana kadar çalışır.
   Future<void> run(Peer peer, Transfer t) async {
     final file = File(t.path!);
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8)
-      ..idleTimeout = const Duration(seconds: 5);
+      ..idleTimeout = const Duration(seconds: 30);
     var fails = 0;
     t.mark(TState.waiting, 'Alıcıya bağlanılıyor…');
     app.log('Gönderim başladı: ${t.name} → ${peer.name}');
@@ -149,7 +147,6 @@ class Sender {
     return ((jsonDecode(body) as Map<String, dynamic>)['received'] as num).toInt();
   }
 
-  /// Blokları 64 KB'lık parçalara böler; hız sınırını uygular.
   Stream<List<int>> _pieces(BlockReader reader) async* {
     final clock = Stopwatch()..start();
     var counted = 0;
@@ -188,8 +185,11 @@ class Sender {
       path: t.path!,
       size: t.size,
       start: offset,
+      block: 2 << 20,
+      depth: 2,
       rescue: app.rescueMode,
       unbuffered: app.unbuffered,
+      slowTimeout: const Duration(seconds: 30),
       log: (m) => app.log('[${t.name}] $m'),
     );
 
@@ -204,8 +204,6 @@ class Sender {
     var modeLogged = false;
     final stall = Completer<void>();
 
-    // Bekçi: veri akmıyorsa nedenini ayır. Kaynak disk yavaşsa bağlantıyı bozma;
-    // ağ takılıyorsa bağlantıyı kes ve kaldığı yerden devam et.
     final timer = Timer.periodic(const Duration(seconds: 1), (_) {
       hist.add(sent);
       if (hist.length > 16) hist.removeAt(0);
@@ -220,7 +218,7 @@ class Sender {
       if (hist.length >= 4) {
         t.peak = max(t.peak, (hist.last - hist[hist.length - 4]) / 3);
       }
-      if (!modeLogged && reader.mode != 'normal' || (!modeLogged && hist.length > 2)) {
+      if (!modeLogged && (reader.mode != 'normal' || hist.length > 2)) {
         modeLogged = true;
         app.log('[${t.name}] okuma modu: ${reader.mode}');
       }
@@ -264,7 +262,7 @@ class Sender {
       }
     });
 
-    final stall0 = stall; // okunabilirlik için
+    final stall0 = stall;
     final upload = () async {
       final stream = _pieces(reader).map<List<int>>((b) {
         sent += b.length;
@@ -296,6 +294,9 @@ class Sender {
       rethrow;
     } finally {
       timer.cancel();
+      if (reader.slowRanges.isNotEmpty) {
+        app.log('[${t.name}] ${reader.slowRanges.length} yavaş blok tespit edildi');
+      }
       reader.dispose();
       t.skippedBytes = max(t.skippedBytes, reader.skippedBytes);
       t.sourceSlow = false;
