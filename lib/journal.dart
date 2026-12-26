@@ -1,14 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-class SkipRange {
-  SkipRange(this.off, this.len);
-  final int off;
-  final int len;
-  Map<String, dynamic> toJson() => {'off': off, 'len': len};
-  static SkipRange fromJson(Map<String, dynamic> m) =>
-      SkipRange((m['off'] as num).toInt(), (m['len'] as num).toInt());
-}
+import 'models.dart';
 
 class Journal {
   Journal({
