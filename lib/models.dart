@@ -1,6 +1,16 @@
 const int kPort = 53318;
 const int kDiscoveryPort = 53319;
 
+/// Kurtarma modunda atlanan aralık (offset + uzunluk).
+class SkipRange {
+  SkipRange(this.off, this.len);
+  final int off;
+  final int len;
+  Map<String, dynamic> toJson() => {'off': off, 'len': len};
+  static SkipRange fromJson(Map<String, dynamic> m) =>
+      SkipRange((m['off'] as num).toInt(), (m['len'] as num).toInt());
+}
+
 class Peer {
   Peer({
     required this.id,
@@ -39,24 +49,26 @@ class Transfer {
   final String id, name, peerName;
   final int size;
   final bool incoming;
-  final Peer? peer; // gönderimde hedef cihaz
-  final String? path; // gönderimde kaynak dosya
-  final bool tempCopy; // Android picker'ın cache kopyası mı
+  final Peer? peer;
+  final String? path;
+  final bool tempCopy;
   final DateTime createdAt;
   DateTime? finishedAt;
 
   int done = 0;
+  int committed = 0; // alıcının fsync ettiği offset
+  List<SkipRange> skippedRanges = []; // kurtarma modunda atlanan aralıklar
   TState state = TState.queued;
   String note = '';
   String? savedPath;
-  double speed = 0; // bayt/sn (1 sn'lik)
-  double smoothSpeed = 0; // kalan süre tahmini için yumuşatılmış hız
+  double speed = 0;
+  double smoothSpeed = 0;
   double peak = 0;
   int retries = 0;
   bool cancelRequested = false;
   bool pauseRequested = false;
-  bool sourceSlow = false; // gönderen taraf kaynak disk yavaş mı
-  int skippedBytes = 0; // kurtarma modunda atlanan bayt
+  bool sourceSlow = false;
+  int skippedBytes = 0;
 
   bool get finished =>
       state == TState.done || state == TState.failed || state == TState.canceled;
@@ -64,7 +76,6 @@ class Transfer {
   double get progress =>
       size == 0 ? 1 : (done / size).clamp(0.0, 1.0).toDouble();
 
-  /// Sıralama: aktif en üstte, tamamlanan / hatalı / iptal en altta.
   int get rank => switch (state) {
         TState.active => 0,
         TState.retrying => 1,
