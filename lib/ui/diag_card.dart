@@ -136,13 +136,13 @@ class DiagCard extends StatelessWidget {
                   alignment: Alignment.centerLeft,
                   child: Text(
                     '• Yavaş bölge çıkarsa: dosyayı Explorer ile aynı diskte başka bir klasöre '
-                    'kopyalayın ve kopyayı gönderin (parçalanmayı giderir).\n'
+                    'kopyalayın veya SSD\'ye taşıyın (parçalanmayı giderir).\n'
                     '• Zayıf sektör şüphesi: yedek aldıktan sonra yönetici CMD\'de '
                     '"chkdsk D: /r" çalıştırın (uzun sürer).\n'
                     '• Hepsi yavaşsa: Görev Yöneticisi > Disk. Etkin süre %100, aktarım KB/s ise '
                     'Kaynak İzleyicisi > Disk sekmesinden diski kullanan işlemi bulun.\n'
                     '• "Önbelleksiz okuma" anahtarını açıp haritayı tekrar çalıştırın ve karşılaştırın.\n'
-                    '• Okunamayan sektör hatası alırsanız "Kurtarma modu"nu açın.',
+                    '• Okunamayan veya 30 sn üzeri parça hatası alırsanız "Kurtarma modu"nu açın.',
                     style: TextStyle(fontSize: 12.5, color: kMuted),
                   ),
                 ),
