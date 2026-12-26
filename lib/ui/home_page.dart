@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../app_state.dart';
 import '../models.dart';
+import 'diag_card.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -63,6 +64,8 @@ class HomePage extends StatelessWidget {
                 : 'Dosya seç ve ${s.selected!.name} cihazına gönder',
           ),
         ),
+        const SizedBox(height: 18),
+        DiagCard(s),
       ],
     );
   }
@@ -151,6 +154,25 @@ class HomePage extends StatelessWidget {
             value: s.autoAccept,
             onChanged: s.setAutoAccept,
           ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Kurtarma modu'),
+            subtitle: const Text(
+                'Okunamayan 64 KB\'lık parçalar sıfırla doldurulup atlanır; dosya o noktada bozuk olabilir.',
+                style: TextStyle(fontSize: 12, color: kMuted)),
+            value: s.rescueMode,
+            onChanged: s.setRescueMode,
+          ),
+          if (Platform.isWindows)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Önbelleksiz okuma (deneysel)'),
+              subtitle: const Text(
+                  'Büyük dosyalarda Windows önbelleğini kullanmaz. Açılışta doğrulanır, olmazsa normal okumaya döner.',
+                  style: TextStyle(fontSize: 12, color: kMuted)),
+              value: s.unbuffered,
+              onChanged: s.setUnbuffered,
+            ),
           Row(
             children: [
               const Icon(Icons.speed_rounded, size: 18, color: kMuted),
@@ -175,6 +197,7 @@ class HomePage extends StatelessWidget {
       ),
     );
   }
+
   Widget _peerCard(Peer p) {
     final sel = s.selected?.id == p.id;
     return Padding(
