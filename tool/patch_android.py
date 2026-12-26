@@ -14,33 +14,103 @@ PERMS = [
 MAIN_ACTIVITY = '''package __PKG__
 
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
+import android.os.PowerManager
+import android.os.StatFs
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "zerolan/native")
             .setMethodCallHandler { call, result ->
-                val i = Intent(this, TransferService::class.java)
                 try {
                     when (call.method) {
                         "start" -> {
+                            val i = Intent(this, TransferService::class.java)
                             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
                             result.success(null)
                         }
                         "stop" -> {
-                            stopService(i)
+                            stopService(Intent(this, TransferService::class.java))
+                            result.success(null)
+                        }
+                        "sysinfo" -> result.success(sysInfo())
+                        "freeSpace" -> result.success(freeSpace(call.argument<String>("path")))
+                        "keepScreen" -> {
+                            val on = call.argument<Boolean>("on") ?: false
+                            runOnUiThread {
+                                if (on) {
+                                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                } else {
+                                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                }
+                            }
                             result.success(null)
                         }
                         else -> result.notImplemented()
                     }
                 } catch (e: Exception) {
-                    result.error("svc", e.message, null)
+                    result.error("native", e.message, null)
                 }
             }
+    }
+
+    private fun sysInfo(): Map<String, Any?> {
+        val m = HashMap<String, Any?>()
+        try {
+            val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val wi = wm.connectionInfo
+            if (wi != null) {
+                m["rssi"] = wi.rssi
+                m["linkMbps"] = wi.linkSpeed
+                m["freqMHz"] = wi.frequency
+                if (Build.VERSION.SDK_INT >= 29) {
+                    m["rxMbps"] = wi.rxLinkSpeedMbps
+                    m["txMbps"] = wi.txLinkSpeedMbps
+                }
+            }
+        } catch (_: Exception) {}
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            m["screenOn"] = pm.isInteractive
+            m["powerSave"] = pm.isPowerSaveMode
+            if (Build.VERSION.SDK_INT >= 29) {
+                m["thermal"] = pm.currentThermalStatus
+            }
+        } catch (_: Exception) {}
+        try {
+            val b = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (b != null) {
+                m["battTempC"] = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) / 10.0
+                m["battPct"] = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                m["plugged"] = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+            }
+        } catch (_: Exception) {}
+        return m
+    }
+
+    private fun freeSpace(path: String?): Map<String, Any?> {
+        val m = HashMap<String, Any?>()
+        try {
+            var f = File(path ?: Environment.getExternalStorageDirectory().absolutePath)
+            while (!f.exists()) {
+                f = f.parentFile ?: break
+            }
+            val st = StatFs(f.absolutePath)
+            m["free"] = st.availableBytes
+            m["total"] = st.totalBytes
+        } catch (_: Exception) {}
+        return m
     }
 }
 '''
