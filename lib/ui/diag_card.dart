@@ -125,9 +125,9 @@ class DiagCard extends StatelessWidget {
             Text(m.verdict(), style: const TextStyle(fontSize: 13.5)),
           ],
           const SizedBox(height: 6),
-          const Theme(
+          Theme(
             data: ThemeData(dividerColor: Colors.transparent),
-            child: ExpansionTile(
+            child: const ExpansionTile(
               tilePadding: EdgeInsets.zero,
               title: Text('Disk yavaşsa ne yapmalı', style: TextStyle(fontSize: 13.5)),
               childrenPadding: EdgeInsets.only(bottom: 8),
