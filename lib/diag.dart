@@ -151,7 +151,7 @@ class Diag {
     } else if (limit != null && th >= 0.5) {
       verdict = 'hız sınırı ($limit) yüzünden yavaş';
     } else if (rd >= 0.5) {
-      verdict = 'DARBOĞAZ: PC dosya okuması';
+      verdict = 'DARBOĞAZ: PC dosya okuması (disk/dosya yavaş; SSD\'ye kopyalayın)';
     } else if (seg > 50 && loss >= 1.0) {
       verdict = 'DARBOĞAZ: ağda paket kaybı (kablo / Wi-Fi / telefon)';
     } else if (bl >= 0.6) {
