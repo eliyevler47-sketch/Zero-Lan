@@ -16,6 +16,11 @@ class _Fatal implements Exception {
   final bool canceled;
 }
 
+class _AbortChunk implements Exception {
+  _AbortChunk(this.why);
+  final String why;
+}
+
 class Sender {
   Sender(this.app);
   final AppState app;
@@ -60,7 +65,7 @@ class Sender {
     final file = File(t.path!);
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8)
-      ..idleTimeout = const Duration(seconds: 30);
+      ..idleTimeout = const Duration(seconds: 120);
     var fails = 0;
     t.mark(TState.waiting, 'Alıcıya bağlanılıyor…');
     app.log('Gönderim başladı: ${t.name} → ${peer.name}');
@@ -97,6 +102,13 @@ class Sender {
           app.log('Gönderim tamamlandı: ${t.name}');
           app.changed();
           return;
+        } on _AbortChunk catch (e) {
+          if (t.cancelRequested) break;
+          if (t.pauseRequested) {
+            _paused(t);
+            return;
+          }
+          throw HttpException(e.why);
         } on SourceReadException catch (e) {
           t.mark(TState.failed, e.message);
           app.log('${t.name}: ${e.message}');
@@ -178,11 +190,12 @@ class Sender {
     req.contentLength = len;
     req.headers.contentType = ContentType.binary;
 
+    // 64 KiB blok: yavaş HDD bölgesinde bile ilerleme ~1 saniyede bir akar.
     final reader = BlockReader(
       path: t.path!,
       size: offset + len,
       start: offset,
-      block: 256 << 10,
+      block: 64 << 10,
       depth: 1,
       rescue: app.rescueMode,
       unbuffered: app.unbuffered,
@@ -190,11 +203,60 @@ class Sender {
     );
 
     var sentInChunk = 0;
-    var lastBytes = 0;
+    var lastSeenSent = 0;
+    var lastProgressAt = DateTime.now();
+    final hist = <int>[0];
+    var aborted = false;
+    String? abortWhy;
+
     final timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      final delta = sentInChunk - lastBytes;
-      lastBytes = sentInChunk;
-      t.tickSpeed(delta.toDouble());
+      if (aborted) return;
+
+      if (t.cancelRequested) {
+        abortWhy = 'iptal';
+      } else if (t.pauseRequested) {
+        abortWhy = 'duraklatıldı';
+      }
+      if (abortWhy != null) {
+        aborted = true;
+        try {
+          req.abort();
+        } catch (_) {}
+        return;
+      }
+
+      final now = DateTime.now();
+      if (sentInChunk != lastSeenSent) {
+        lastSeenSent = sentInChunk;
+        lastProgressAt = now;
+        if (t.sourceSlow ||
+            t.note.startsWith('disk bekleniyor') ||
+            t.note.startsWith('Kaynak disk yavaş')) {
+          t.sourceSlow = false;
+          t.note = 'gönderiliyor';
+          app.log('[${t.name}] kaynak disk toparlandı @${fmtBytes(offset + sentInChunk)}');
+        }
+      } else {
+        final waited = now.difference(lastProgressAt).inSeconds;
+        if (waited >= 2) {
+          t.sourceSlow = true;
+          t.note = 'disk bekleniyor ($waited sn) — yavaş bölge';
+        }
+      }
+
+      hist.add(sentInChunk);
+      if (hist.length > 10) hist.removeAt(0);
+      if (hist.length >= 2) {
+        final secs = hist.length - 1;
+        final avg = (hist.last - hist.first) / secs;
+        if (avg > 0) {
+          t.tickSpeed(avg);
+        } else if (t.speed > 0) {
+          // 10 sn boyunca veri gelmedi: 0'a düşürme, son hızı yavaşça azalt.
+          t.speed = max(t.speed * 0.7, 1);
+          t.smoothSpeed = max(t.smoothSpeed * 0.7, 1);
+        }
+      }
       app.changed();
     });
 
@@ -205,7 +267,8 @@ class Sender {
         return b;
       });
       await req.addStream(stream);
-      final res = await req.close().timeout(const Duration(minutes: 30));
+      if (aborted) throw _AbortChunk(abortWhy ?? 'iptal');
+      final res = await req.close().timeout(const Duration(hours: 2));
       final body = await utf8.decoder.bind(res).join();
       if (res.statusCode == 409) {
         final m = jsonDecode(body) as Map<String, dynamic>;
@@ -220,10 +283,19 @@ class Sender {
       if (reader.slowRanges.isNotEmpty) {
         app.log('[${t.name}] ${reader.slowRanges.length} yavaş blok @${fmtBytes(offset)}');
       }
+    } catch (e) {
+      if (aborted) throw _AbortChunk(abortWhy ?? 'iptal');
+      rethrow;
     } finally {
       timer.cancel();
       reader.dispose();
       t.sourceSlow = false;
+      if (!t.finished &&
+          t.state == TState.active &&
+          !t.pauseRequested &&
+          !t.cancelRequested) {
+        t.note = 'gönderiliyor';
+      }
       app.changed();
     }
   }
