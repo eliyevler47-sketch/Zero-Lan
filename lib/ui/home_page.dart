@@ -158,7 +158,7 @@ class HomePage extends StatelessWidget {
             contentPadding: EdgeInsets.zero,
             title: const Text('Kurtarma modu'),
             subtitle: const Text(
-                'Okunamayan 64 KB\'lık parçalar sıfırla doldurulup atlanır; dosya o noktada bozuk olabilir.',
+                'Okunamayan veya 30 sn üzeri 64 KB\'lık parçalar sıfırla doldurulup atlanır; dosya o noktada bozuk olabilir.',
                 style: TextStyle(fontSize: 12, color: kMuted)),
             value: s.rescueMode,
             onChanged: s.setRescueMode,
