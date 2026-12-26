@@ -49,9 +49,11 @@ class AppState extends ChangeNotifier {
   bool _pumping = false;
 
   /// Protokolün kullanacağı chunk boyutu (alıcı önerir, gönderen uyar).
+  /// Yavaş HDD bölgesinde küçük chunk: ilerleme ekrana sık yansır,
+  /// hata olursa en fazla bir chunk tekrar okunur.
   int get chunkSize {
-    if (Platform.isAndroid) return 8 << 20; // 8 MB
-    return 8 << 20; // PC: 8 MB (HDD dostu)
+    if (Platform.isAndroid) return 2 << 20; // Android: 2 MB
+    return 1 << 20; // PC / HDD: 1 MB
   }
 
   void changed() => notifyListeners();
