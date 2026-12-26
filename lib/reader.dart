@@ -9,7 +9,6 @@ import 'package:ffi/ffi.dart';
 
 import 'models.dart';
 
-/// Kaynak dosya okunamadı (kurtarma modu kapalıyken).
 class SourceReadException implements Exception {
   SourceReadException(this.message);
   final String message;
@@ -21,10 +20,6 @@ abstract class RawReader {
   Future<Uint8List> read(int offset, int length);
   Future<void> close();
 }
-
-// ---------------------------------------------------------------------------
-// Normal (önbellekli) okuyucu
-// ---------------------------------------------------------------------------
 
 class IoReader implements RawReader {
   IoReader._(this._raf);
@@ -56,7 +51,7 @@ class IoReader implements RawReader {
 }
 
 // ---------------------------------------------------------------------------
-// Windows önbelleksiz okuyucu (FILE_FLAG_NO_BUFFERING), ayrı isolate içinde
+// Windows önbelleksiz okuyucu
 // ---------------------------------------------------------------------------
 
 typedef _CreateFileN = IntPtr Function(
@@ -91,14 +86,11 @@ class _WinFile {
 
     final p = path.toNativeUtf16();
     try {
-      // GENERIC_READ, SHARE_READ|WRITE|DELETE, OPEN_EXISTING,
-      // FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN
       _h = create(p, 0x80000000, 7, nullptr, 3, 0x20000000 | 0x08000000, 0);
     } finally {
       malloc.free(p);
     }
     if (_h == -1 || _h == 0) throw Exception('CreateFileW hata kodu ${_err()}');
-    // MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE -> sayfa hizalı bellek
     _buf = alloc(nullptr, cap, 0x3000, 0x04);
     if (_buf == nullptr) {
       _close(_h);
@@ -137,7 +129,7 @@ class _WinFile {
 
   void close() {
     _close(_h);
-    _free(_buf, 0, 0x8000); // MEM_RELEASE
+    _free(_buf, 0, 0x8000);
     calloc.free(_got);
   }
 }
@@ -209,7 +201,6 @@ class WinReader implements RawReader {
   }
 }
 
-/// Tanılama için: istenirse önbelleksiz, olmazsa sessizce normal okuyucu.
 Future<RawReader> openRawReader(String path, int cap, bool unbuffered) async {
   if (unbuffered && Platform.isWindows) {
     try {
@@ -220,7 +211,7 @@ Future<RawReader> openRawReader(String path, int cap, bool unbuffered) async {
 }
 
 // ---------------------------------------------------------------------------
-// Derin okuma hattı: HDD dostu, yavaş blok tespitli
+// Blok okuyucu: HDD dostu, tek sıralı, yavaş blok tespitli
 // ---------------------------------------------------------------------------
 
 class BlockReader {
@@ -228,18 +219,19 @@ class BlockReader {
     required this.path,
     required this.size,
     this.start = 0,
-    this.block = 2 << 20, // 2 MiB: büyük paketlerde daha az sistem çağrısı
-    this.depth = 2, // HDD'de kafa hareketini sınırlı tut
+    this.block = 256 << 10, // 256 KiB: yavaş bölgede ağa sık veri akar
+    this.depth = 1, // HDD: tek sıralı okuyucu
     this.rescue = false,
     this.unbuffered = false,
-    this.slowTimeout = const Duration(seconds: 30),
+    this.hardTimeout = const Duration(seconds: 300),
+    this.rescuePieceTimeout = const Duration(seconds: 5),
     this.log,
   }) : _total = ((size - start) + block - 1) ~/ block;
 
   final String path;
   final int size, start, block, depth;
   final bool rescue, unbuffered;
-  final Duration slowTimeout;
+  final Duration hardTimeout, rescuePieceTimeout;
   final void Function(String)? log;
   final int _total;
 
@@ -249,15 +241,14 @@ class BlockReader {
   final List<String> slowRanges = [];
 
   final _ready = <int, Uint8List>{};
-  int _next = 0; // tüketicinin beklediği blok
-  int _nextRead = 0; // okunmak üzere atanacak sonraki blok
+  int _next = 0;
+  int _nextRead = 0;
   bool _closed = false;
   Object? _error;
   Completer<void>? _data;
   Completer<void>? _space;
   final _waitClock = Stopwatch();
 
-  /// Tüketicinin (ağ) veri beklediği toplam süre (mikrosaniye).
   int waitedMicros() => _waitClock.elapsedMicroseconds;
 
   void dispose() {
@@ -305,7 +296,6 @@ class BlockReader {
         for (var i = 0; i < depth; i++) {
           readers.add(await WinReader.open(path, cap));
         }
-        // Doğrulama: ilk blok iki yolla da aynı mı?
         final n = min(block, size - start);
         final a = await readers[0].read(start, n);
         final io = await IoReader.open(path);
@@ -362,45 +352,36 @@ class BlockReader {
   }
 
   Future<Uint8List> _readBlock(RawReader r, int off, int len) async {
-    for (var attempt = 1;; attempt++) {
-      final sw = Stopwatch()..start();
-      try {
-        final fut = r.read(off, len);
-        final b = rescue ? await fut.timeout(slowTimeout) : await fut;
-        sw.stop();
-        if (b.length != len) {
-          throw FileSystemException('Dosya beklenenden kısa', path);
-        }
-        bytesRead += len;
-        if (sw.elapsedMilliseconds > 1500) {
-          slowRanges.add('${fmtBytes(off)} (+${fmtBytes(len)}) ${sw.elapsedMilliseconds} ms');
-          log?.call('Yavaş blok @${fmtBytes(off)}: ${sw.elapsedMilliseconds} ms');
-        }
-        return b;
-      } on TimeoutException {
-        sw.stop();
-        log?.call('Okuma zaman aşımı @${fmtBytes(off)} (${sw.elapsedMilliseconds} ms)');
-        if (!rescue) {
-          throw SourceReadException(
-              'Kaynak disk okuması zaman aşımına uğradı @${fmtBytes(off)}. '
-              'Kurtarma modunu açarak çok yavaş kısımları atlayabilirsiniz.');
-        }
-        return _rescueBlock(r, off, len);
-      } on FileSystemException catch (e) {
-        sw.stop();
-        if (_closed) rethrow;
-        log?.call('Okuma hatası @${fmtBytes(off)} (deneme $attempt): ${e.message}');
-        if (attempt < 3) {
-          await Future<void>.delayed(Duration(milliseconds: 500 * attempt));
-          continue;
-        }
-        if (!rescue) {
-          throw SourceReadException(
-              'Kaynak disk okunamadı @${fmtBytes(off)}: ${e.message}. '
-              'Kurtarma modunu açarak okunamayan kısımları atlayabilirsiniz.');
-        }
-        return _rescueBlock(r, off, len);
+    final sw = Stopwatch()..start();
+    try {
+      final b = await r.read(off, len).timeout(hardTimeout);
+      sw.stop();
+      if (b.length != len) throw FileSystemException('Dosya beklenenden kısa', path);
+      bytesRead += len;
+      if (sw.elapsedMilliseconds > 2000) {
+        slowRanges.add('${fmtBytes(off)} (+${fmtBytes(len)}) ${sw.elapsedMilliseconds} ms');
+        log?.call('Yavaş blok @${fmtBytes(off)}: ${sw.elapsedMilliseconds} ms');
       }
+      return b;
+    } on TimeoutException {
+      sw.stop();
+      log?.call('Okuma zaman aşımı @${fmtBytes(off)} (${sw.elapsedMilliseconds} ms)');
+      if (!rescue) {
+        throw SourceReadException(
+            'Kaynak disk ${hardTimeout.inSeconds} sn yanıt vermedi @${fmtBytes(off)}. '
+            'Kurtarma modunu açarak bu bölgeyi atlayabilirsiniz.');
+      }
+      return _rescueBlock(r, off, len);
+    } on FileSystemException catch (e) {
+      sw.stop();
+      if (_closed) rethrow;
+      log?.call('Okuma hatası @${fmtBytes(off)}: ${e.message}');
+      if (!rescue) {
+        throw SourceReadException(
+            'Kaynak disk okunamadı @${fmtBytes(off)}: ${e.message}. '
+            'Kurtarma modunu açarak bu bölgeyi atlayabilirsiniz.');
+      }
+      return _rescueBlock(r, off, len);
     }
   }
 
@@ -413,7 +394,7 @@ class BlockReader {
       Uint8List? got;
       for (var k = 0; k < 2 && got == null; k++) {
         try {
-          final b = await r.read(off + pos, n).timeout(const Duration(seconds: 5));
+          final b = await r.read(off + pos, n).timeout(rescuePieceTimeout);
           if (b.length == n) got = b;
         } on TimeoutException {
           log?.call('Kurtarma: parça zaman aşımı @${fmtBytes(off + pos)}');
@@ -433,7 +414,6 @@ class BlockReader {
     return out;
   }
 
-  /// Blokları sırayla verir; arkada eşzamanlı okur.
   Stream<Uint8List> stream() async* {
     try {
       await _open();
