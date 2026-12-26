@@ -474,4 +474,4 @@ class AppState extends ChangeNotifier {
     transfers.removeWhere((t) => t.incoming == incoming && t.finished);
     notifyListeners();
   }
-}
+}s
