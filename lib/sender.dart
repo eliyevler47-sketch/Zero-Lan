@@ -10,17 +10,10 @@ import 'app_state.dart';
 import 'models.dart';
 import 'reader.dart';
 
-const _piece = 64 << 10;
-
 class _Fatal implements Exception {
   _Fatal(this.msg, [this.canceled = false]);
   final String msg;
   final bool canceled;
-}
-
-class _Stall implements Exception {
-  _Stall(this.why);
-  final String why;
 }
 
 class Sender {
@@ -82,14 +75,20 @@ class Sender {
         final before = t.done;
         try {
           if (!await file.exists()) throw _Fatal('Kaynak dosya bulunamadı');
-          final got = await _prepare(client, peer, t);
+          final prep = await _prepare(client, peer, t);
+          final got = prep.$1;
+          final chunkSize = prep.$2;
           if (got > t.size) throw _Fatal('Alıcıdaki dosya daha büyük');
           t.done = got;
-          if (got < t.size) await _upload(client, peer, t, got);
+          t.committed = got;
+          if (got < t.size) {
+            await _sendAll(client, peer, t, got, chunkSize);
+          }
           await _complete(client, peer, t);
           final skipped = t.skippedBytes;
           t
             ..done = t.size
+            ..committed = t.size
             ..mark(
                 TState.done,
                 skipped > 0
@@ -111,12 +110,11 @@ class Sender {
           }
           fails = t.done > before ? 1 : fails + 1;
           t.retries += 1;
-          final reason = e is _Stall ? 'takıldı (${e.why})' : 'bağlantı hatası';
-          var detail = e is _Stall ? '' : e.toString().replaceAll('\n', ' ');
+          var detail = e.toString().replaceAll('\n', ' ');
           if (detail.length > 110) detail = '${detail.substring(0, 110)}…';
           t.mark(TState.retrying,
-              '$reason → $fails. deneme${detail.isEmpty ? '' : ' · $detail'}');
-          app.log('[${t.name}] @${fmtBytes(t.done)} $reason ${e is _Stall ? '' : e}');
+              'bağlantı hatası → $fails. deneme${detail.isEmpty ? '' : ' · $detail'}');
+          app.log('[${t.name}] @${fmtBytes(t.done)} hata: $e');
           app.changed();
           await _sleep(t, min(2 * fails, 6));
         }
@@ -130,7 +128,7 @@ class Sender {
     }
   }
 
-  Future<int> _prepare(HttpClient c, Peer p, Transfer t) async {
+  Future<(int, int)> _prepare(HttpClient c, Peer p, Transfer t) async {
     final req = await c.postUrl(p.url('/prepare'));
     req.headers.contentType = ContentType.json;
     req.write(jsonEncode({
@@ -144,165 +142,66 @@ class Sender {
     if (res.statusCode == 403) throw _Fatal('Alıcı reddetti');
     if (res.statusCode == 410) throw _Fatal('Alıcı iptal etti', true);
     if (res.statusCode != 200) throw HttpException('prepare ${res.statusCode}');
-    return ((jsonDecode(body) as Map<String, dynamic>)['received'] as num).toInt();
+    final m = jsonDecode(body) as Map<String, dynamic>;
+    return (
+      (m['received'] as num).toInt(),
+      (m['chunkSize'] as num?)?.toInt() ?? app.chunkSize,
+    );
   }
 
-  Stream<List<int>> _pieces(BlockReader reader) async* {
-    final clock = Stopwatch()..start();
-    var counted = 0;
-    var lastLimit = app.speedLimitMB;
-    await for (final block in reader.stream()) {
-      for (var o = 0; o < block.length; o += _piece) {
-        final e = min(o + _piece, block.length);
-        yield Uint8List.sublistView(block, o, e);
-        final limitMB = app.speedLimitMB;
-        if (limitMB != lastLimit) {
-          lastLimit = limitMB;
-          clock.reset();
-          counted = 0;
-        }
-        if (limitMB > 0) {
-          counted += e - o;
-          final due = (counted * 1e6 / (limitMB * 1048576)).round();
-          final wait = due - clock.elapsedMicroseconds;
-          if (wait > 2000) await Future<void>.delayed(Duration(microseconds: wait));
-        }
-      }
+  Future<void> _sendAll(
+      HttpClient c, Peer p, Transfer t, int offset, int chunkSize) async {
+    var sent = offset;
+    while (sent < t.size) {
+      if (t.cancelRequested || t.pauseRequested) return;
+      final len = min(chunkSize, t.size - sent);
+      await _sendChunk(c, p, t, sent, len);
+      sent += len;
+      t.done = sent;
+      t.committed = sent;
+      app.changed();
     }
   }
 
-  Future<void> _upload(HttpClient c, Peer p, Transfer t, int offset) async {
-    final req = await c.putUrl(p.url('/upload/${t.id}', {'offset': '$offset'}));
+  Future<void> _sendChunk(
+      HttpClient c, Peer p, Transfer t, int offset, int len) async {
+    final req = await c.putUrl(p.url('/chunk/${t.id}', {'offset': '$offset'}));
     req.bufferOutput = false;
-    req.contentLength = t.size - offset;
+    req.contentLength = len;
     req.headers.contentType = ContentType.binary;
-    t.mark(TState.active, '');
-    t.smoothSpeed = 0;
-    t.sourceSlow = false;
-    app.changed();
 
     final reader = BlockReader(
       path: t.path!,
-      size: t.size,
+      size: offset + len,
       start: offset,
-      block: 2 << 20,
-      depth: 2,
+      block: 256 << 10,
+      depth: 1,
       rescue: app.rescueMode,
       unbuffered: app.unbuffered,
-      slowTimeout: const Duration(seconds: 30),
       log: (m) => app.log('[${t.name}] $m'),
     );
 
-    var sent = offset;
-    var sending = true;
-    var aborted = false;
-    String? why;
-    final hist = <int>[offset];
-    final waitHist = <double>[];
-    var lastWait = 0;
-    var lastRead = 0;
-    var modeLogged = false;
-    final stall = Completer<void>();
-
-    final timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      hist.add(sent);
-      if (hist.length > 16) hist.removeAt(0);
-      final w = reader.waitedMicros();
-      waitHist.add((w - lastWait) / 1e6);
-      lastWait = w;
-      if (waitHist.length > 8) waitHist.removeAt(0);
-      final rb = reader.bytesRead;
-      final readBps = (rb - lastRead).toDouble();
-      lastRead = rb;
-      t.tickSpeed((hist.last - hist[max(0, hist.length - 2)]).toDouble());
-      if (hist.length >= 4) {
-        t.peak = max(t.peak, (hist.last - hist[hist.length - 4]) / 3);
-      }
-      if (!modeLogged && (reader.mode != 'normal' || hist.length > 2)) {
-        modeLogged = true;
-        app.log('[${t.name}] okuma modu: ${reader.mode}');
-      }
-      final srcShare = waitHist.isEmpty
-          ? 0.0
-          : waitHist.reduce((a, b) => a + b) / waitHist.length;
-
-      if (t.cancelRequested) {
-        why = 'iptal';
-      } else if (t.pauseRequested) {
-        why = 'duraklatıldı';
-      } else if (sending) {
-        final noFlow = hist.length >= 9 && hist.last == hist[hist.length - 9];
-        final lowAvg = hist.length == 16 &&
-            (hist.last - hist.first) / 15 < max(16 * 1024, t.peak * 0.08);
-        if (noFlow || lowAvg) {
-          if (srcShare >= 0.5) {
-            if (!t.sourceSlow) {
-              t.sourceSlow = true;
-              app.log('[${t.name}] DARBOĞAZ: kaynak disk yavaş okuyor '
-                  '@${fmtBytes(sent)} (okuma ≈ ${fmtBytes(readBps)}/sn) — ağ sağlam, bağlantı korunuyor');
-            }
-            t.note = 'PC diski yavaş okuyor (${fmtBytes(readBps)}/sn) — bekleniyor';
-          } else {
-            why = noFlow ? 'veri akmıyor (8 sn)' : 'hız düştü';
-          }
-        } else if (t.sourceSlow && srcShare < 0.2) {
-          t.sourceSlow = false;
-          t.note = '';
-          app.log('[${t.name}] kaynak disk toparlandı @${fmtBytes(sent)}');
-        }
-      }
-      if (why != null && !aborted) {
-        aborted = true;
-        try {
-          req.abort();
-        } catch (_) {}
-        if (!stall.isCompleted) stall.complete();
-      } else {
-        app.changed();
-      }
-    });
-
-    final stall0 = stall;
-    final upload = () async {
-      final stream = _pieces(reader).map<List<int>>((b) {
-        sent += b.length;
-        t.done = sent;
-        return b;
-      });
-      await req.addStream(stream);
-      sending = false;
-      final res = await req.close();
+    try {
+      await req.addStream(reader.stream());
+      final res = await req.close().timeout(const Duration(minutes: 30));
       final body = await utf8.decoder.bind(res).join();
+      if (res.statusCode == 409) {
+        // Alıcı farklı bir committed bildirdi; üst katman prepare ile düzeltecek.
+        final m = jsonDecode(body) as Map<String, dynamic>;
+        final rec = (m['received'] as num).toInt();
+        throw HttpException('offset uyuşmadı: alıcı $rec');
+      }
       if (res.statusCode == 410) throw _Fatal('Alıcı iptal etti', true);
       if (res.statusCode != 200) {
-        throw HttpException('yükleme ${res.statusCode}: $body');
+        throw HttpException('chunk ${res.statusCode}: $body');
       }
-    }();
-    unawaited(upload.catchError((Object _) {}));
-
-    try {
-      await Future.any<void>([upload, stall0.future]);
-    } catch (e) {
-      final w = why;
-      if (w != null) throw _Stall(w);
-      if (e is SourceReadException) {
-        try {
-          req.abort();
-        } catch (_) {}
-        throw _Fatal(e.message);
-      }
-      rethrow;
-    } finally {
-      timer.cancel();
-      if (reader.slowRanges.isNotEmpty) {
-        app.log('[${t.name}] ${reader.slowRanges.length} yavaş blok tespit edildi');
-      }
-      reader.dispose();
       t.skippedBytes = max(t.skippedBytes, reader.skippedBytes);
-      t.sourceSlow = false;
+      if (reader.slowRanges.isNotEmpty) {
+        app.log('[${t.name}] ${reader.slowRanges.length} yavaş blok @${fmtBytes(offset)}');
+      }
+    } finally {
+      reader.dispose();
     }
-    final w = why;
-    if (w != null) throw _Stall(w);
   }
 
   Future<void> _complete(HttpClient c, Peer p, Transfer t) async {
