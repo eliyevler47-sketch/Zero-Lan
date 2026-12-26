@@ -48,10 +48,14 @@ class AppState extends ChangeNotifier {
   File? _settingsFile;
   bool _pumping = false;
 
+  /// Protokolün kullanacağı chunk boyutu (alıcı önerir, gönderen uyar).
+  int get chunkSize {
+    if (Platform.isAndroid) return 8 << 20; // 8 MB
+    return 8 << 20; // PC: 8 MB (HDD dostu)
+  }
+
   void changed() => notifyListeners();
-
   bool get hasCustomFolder => (Storage.customDir ?? '').isNotEmpty;
-
   void message(String m) => onMessage?.call(m);
 
   void log(String m) {
@@ -163,7 +167,7 @@ class AppState extends ChangeNotifier {
     rescueMode = v;
     saveSettings();
     log(v
-        ? 'Kurtarma modu açık (okunamayan/30 sn üzeri parçalar atlanır)'
+        ? 'Kurtarma modu açık (okunamayan/5 sn üzeri 64 KB parçalar atlanır)'
         : 'Kurtarma modu kapalı');
     notifyListeners();
   }
