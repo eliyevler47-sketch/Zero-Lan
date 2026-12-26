@@ -18,15 +18,13 @@ class LogPage extends StatelessWidget {
             children: [
               const Expanded(
                 child: Text('Günlük',
-                    style: TextStyle(
-                        fontSize: 17, fontWeight: FontWeight.w700)),
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
               ),
               OutlinedButton.icon(
                 onPressed: s.logs.isEmpty
                     ? null
                     : () {
-                        Clipboard.setData(
-                            ClipboardData(text: s.logs.join('\n')));
+                        Clipboard.setData(ClipboardData(text: s.logs.join('\n')));
                         s.message('Günlük kopyalandı');
                       },
                 icon: const Icon(Icons.copy_rounded, size: 18),
