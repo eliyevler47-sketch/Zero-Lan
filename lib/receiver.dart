@@ -125,13 +125,15 @@ class _Active {
       tick = Timer.periodic(const Duration(milliseconds: 200), (_) {
         ticks++;
         win.total++;
-        if (queue.isEmpty && !writing) {
+        if (!writing) {
           win.starve++;
         } else if (paused) {
           win.pause++;
-        } else if (writing) {
+        } else {
           win.write++;
         }
+        // Birikmiş küçük artık varsa 200 ms içinde yaz (birleştirme beklemesi).
+        if (!writing && queue.isNotEmpty && !aborted) unawaited(writer());
         if (ticks % 5 == 0) {
           t.tickSpeed((pos - lastPos).toDouble());
           lastPos = pos;
@@ -177,7 +179,7 @@ class _Active {
             win.rx += c.length;
             queue.add(c);
             queued += c.length;
-            if (!writing) unawaited(writer());
+            if (!writing && queued >= _writeBlock) unawaited(writer());
             if (!paused && queued >= _highWater) {
               paused = true;
               _sub?.pause();
@@ -185,6 +187,7 @@ class _Active {
           },
           onDone: () {
             inputDone = true;
+            if (!writing && queue.isNotEmpty && !aborted) unawaited(writer());
             maybeFinish();
           },
           onError: (Object e) {
