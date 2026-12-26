@@ -1,311 +1,131 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'models.dart';
-import 'native.dart';
-import 'tcp_stats.dart';
+import 'reader.dart';
 
-const _mib = 1048576;
+class DiskSample {
+  DiskSample(this.offset, this.mbps, this.timedOut);
+  final int offset;
+  final double mbps;
+  final bool timedOut;
+  bool get slow => timedOut || mbps < 5;
+}
 
-/// 5 sn'lik alici penceresi (200 ms'lik orneklerle).
-class RxWin {
-  int rx = 0;
-  int total = 0;
-  int starve = 0; // kuyruk bos, yazma yok: ag veriyi bekliyor
-  int write = 0; // disk yaziyor
-  int pause = 0; // kuyruk doldu, soket durduruldu
-  int maxWriteMs = 0;
+class DiskMap {
+  DiskMap(this.size, this.samples, this.stepBytes, this.mode);
+  final int size;
+  final List<DiskSample> samples;
+  final int stepBytes;
+  final String mode;
 
-  RxWin copy() => RxWin()
-    ..rx = rx
-    ..total = total
-    ..starve = starve
-    ..write = write
-    ..pause = pause
-    ..maxWriteMs = maxWriteMs;
+  static String _gb(int v) => (v / 1073741824).toStringAsFixed(1);
 
-  void reset() {
-    rx = 0;
-    total = 0;
-    starve = 0;
-    write = 0;
-    pause = 0;
-    maxWriteMs = 0;
+  String verdict() {
+    if (samples.isEmpty) return 'Örnek alınamadı.';
+    final slowCount = samples.where((x) => x.slow).length;
+    final ok = samples.where((x) => !x.timedOut).toList();
+    final avg = ok.isEmpty
+        ? 0.0
+        : ok.map((x) => x.mbps).reduce((a, b) => a + b) / ok.length;
+    if (slowCount == 0) {
+      return 'Dosya boyunca okuma hızlı (ortalama ${avg.toStringAsFixed(0)} MB/s, mod: $mode). '
+          'Yavaşlık dosyanın diskteki konumundan gelmiyor; başka bir işlem diski meşgul ediyor olabilir.';
+    }
+    if (slowCount * 2 > samples.length) {
+      return 'Örneklerin çoğu yavaş ($slowCount/${samples.length}, mod: $mode). '
+          'Disk genel olarak yavaş ya da başka bir işlem diski kullanıyor '
+          '(Defender, arama dizini, SysMain). Görev Yöneticisi > Performans > Disk sekmesine bakın.';
+    }
+    final ranges = <String>[];
+    int? a;
+    int? b;
+    for (final x in samples) {
+      if (x.slow) {
+        a ??= x.offset;
+        b = x.offset + stepBytes;
+      } else if (a != null) {
+        ranges.add('${_gb(a)}–${_gb(min(b!, size))} GB');
+        a = null;
+        b = null;
+      }
+    }
+    if (a != null) ranges.add('${_gb(a)}–${_gb(min(b!, size))} GB');
+    return 'Yavaş bölgeler: ${ranges.join(', ')} (mod: $mode). Dosyanın bu kısmı diskte '
+        'yavaş okunuyor: parçalanma veya zayıf sektör. Dosyayı aynı diskte yeni bir '
+        'kopyaya çevirmek genellikle çözer.';
   }
 }
 
 class Diag {
-  static const _thermal = ['yok', 'hafif', 'orta', 'ciddi', 'kritik', 'acil', 'kapanma'];
-  static List<int>? _prevTcp;
-
-  static String _short(String n) => n.length > 28 ? '${n.substring(0, 28)}…' : n;
-
-  // ------------------------------------------------------------ sistem bilgisi
-
-  /// Android: tek satirlik durum (Wi-Fi, sicaklik, termal, ekran). Digerlerinde bos.
-  static Future<String> sys() async {
-    if (!Platform.isAndroid) return '';
-    final m = await Native.sysinfo();
-    if (m.isEmpty) return '';
-    final p = <String>[];
-    final link = (m['linkMbps'] as num?)?.toInt();
-    final rx = (m['rxMbps'] as num?)?.toInt();
-    final rssi = (m['rssi'] as num?)?.toInt();
-    final freq = (m['freqMHz'] as num?)?.toInt();
-    if (link != null && link > 0) {
-      var s = 'Wi-Fi $link Mbps';
-      if (rx != null && rx > 0) s += ' (↓$rx)';
-      if (rssi != null && rssi > -127) s += ' $rssi dBm';
-      if (freq != null && freq > 0) {
-        s += freq >= 5925 ? ' 6 GHz' : (freq >= 4900 ? ' 5 GHz' : ' 2.4 GHz');
-      }
-      p.add(s);
-    }
-    final bt = (m['battTempC'] as num?)?.toDouble();
-    if (bt != null && bt > 0) p.add('pil ${bt.toStringAsFixed(1)}°C');
-    final th = (m['thermal'] as num?)?.toInt();
-    if (th != null && th >= 0) {
-      p.add('termal ${_thermal[min(th, _thermal.length - 1)]}');
-    }
-    if (m['screenOn'] == false) p.add('EKRAN KAPALI');
-    if (m['powerSave'] == true) p.add('pil tasarrufu AÇIK');
-    return p.join(' · ');
-  }
-
-  /// Windows: bagdastirici adi + baglanti hizi. Konsol penceresi kisa sure gorunebilir;
-  /// yalnizca "Sistem bilgisi" dugmesiyle cagrilir.
-  static Future<String> adapters() async {
-    if (!Platform.isWindows) return '';
-    try {
-      final r = await Process.run('powershell', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        r"Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { $_.Name + ' ' + $_.LinkSpeed }",
-      ]).timeout(const Duration(seconds: 15));
-      final s = r.stdout.toString().trim().replaceAll(RegExp(r'[\r\n]+'), ' | ');
-      return s.isEmpty ? '(okunamadı)' : s;
-    } catch (_) {
-      return '(okunamadı)';
-    }
-  }
-
-  // ------------------------------------------------------------ TCP sayaclari
-
-  /// Son cagridan beri [gonderilen segment, yeniden iletilen segment].
-  /// Ilk cagri taban cizgisini kaydeder ve null doner.
-  static List<int>? tcpDelta() {
-    final now = readTcpStats();
-    if (now == null) return null;
-    final p = _prevTcp;
-    _prevTcp = now;
-    if (p == null) return null;
-    return [now[0] - p[0], now[1] - p[1]];
-  }
-
-  static String tcpText(List<int>? tcp) {
-    if (tcp == null || tcp[0] <= 0) return '';
-    final pct = (tcp[1] * 100 / tcp[0]).toStringAsFixed(1);
-    return ' · TCP yeniden iletim %$pct (${tcp[1]}/${tcp[0]} seg)';
-  }
-
-  // ------------------------------------------------------- aktarim satirlari
-
-  static String rxLine(String name, RxWin w, int queued, String sys) {
-    if (w.total == 0) return '';
-    final secs = w.total * 0.2;
-    final rate = w.rx / secs;
-    String pc(int v) => '%${(v * 100 / w.total).round()}';
-    final starve = w.starve * 100 / w.total;
-    final busy = (w.write + w.pause) * 100 / w.total;
-    String verdict;
-    if (rate >= 4 * _mib) {
-      verdict = 'normal';
-    } else if (starve >= 70) {
-      verdict = 'DARBOĞAZ: ağ (veri telefona ulaşmıyor, disk boşta)';
-    } else if (busy >= 70) {
-      verdict = 'DARBOĞAZ: depolama (yazma yetişmiyor)';
-    } else {
-      verdict = 'belirsiz';
-    }
-    return 'Alma [${_short(name)}] ağdan ${fmtBytes(rate)}/sn'
-        ' · veri bekleme ${pc(w.starve)}'
-        ' · disk ${pc(w.write)}'
-        ' · durdurma ${pc(w.pause)}'
-        ' · kuyruk ${fmtBytes(queued)}'
-        ' · en uzun yazma ${w.maxWriteMs} ms'
-        '${sys.isEmpty ? '' : ' · $sys'}'
-        ' → $verdict';
-  }
-
-  static String txLine(String name, double rate, double rd, double bl, double th,
-      List<int>? tcp, String? limit) {
-    String pc(double v) => '%${(v * 100).clamp(0, 100).round()}';
-    final seg = tcp == null ? 0 : tcp[0];
-    final retr = tcp == null ? 0 : tcp[1];
-    final loss = seg > 0 ? retr * 100 / seg : -1.0;
-    String verdict;
-    if (rate >= 4 * _mib) {
-      verdict = 'normal';
-    } else if (limit != null && th >= 0.5) {
-      verdict = 'hız sınırı ($limit) yüzünden yavaş';
-    } else if (rd >= 0.5) {
-      verdict = 'DARBOĞAZ: PC dosya okuması (disk/dosya yavaş; SSD\'ye kopyalayın)';
-    } else if (seg > 50 && loss >= 1.0) {
-      verdict = 'DARBOĞAZ: ağda paket kaybı (kablo / Wi-Fi / telefon)';
-    } else if (bl >= 0.6) {
-      verdict = 'DARBOĞAZ: alıcı/ağ yavaş alıyor, kayıp yok (alıcı satırına bak)';
-    } else {
-      verdict = 'belirsiz';
-    }
-    return 'Gönderme [${_short(name)}] ${fmtBytes(rate)}/sn'
-        ' · dosya okuma ${pc(rd)}'
-        ' · soket bekleme ${pc(bl)}'
-        '${limit == null ? '' : ' · hız sınırı bekleme ${pc(th)}'}'
-        '${tcpText(tcp)}'
-        ' → $verdict';
-  }
-
-  // ------------------------------------------------------------- test yardimcisi
-
-  /// [baslangic ortalamasi, son ortalama, en dusuk] ya da null.
-  static List<double>? stats(List<double> rates) {
-    if (rates.length < 2) return null;
-    final n = min(3, rates.length ~/ 2);
-    double avg(Iterable<double> l) => l.fold(0.0, (a, b) => a + b) / l.length;
-    return [
-      avg(rates.take(n)),
-      avg(rates.skip(rates.length - n)),
-      rates.reduce(min),
-    ];
-  }
-
-  static String statsText(String what, List<double>? st) {
-    if (st == null) return '$what: test çok kısa sürdü';
-    return '$what özet: başlangıç ${fmtBytes(st[0])}/sn → son ${fmtBytes(st[1])}/sn'
-        ' · en düşük ${fmtBytes(st[2])}/sn';
-  }
-
-  static bool collapsed(List<double>? st) =>
-      st != null && (st[1] < st[0] * 0.4 || st[2] < 3 * _mib);
-
-  // -------------------------------------------------------------- disk yazma testi
-
-  static Future<void> diskWrite(
-    Directory dir,
-    int mb, {
-    required void Function(String) log,
-    required bool Function() cancelled,
+  /// Dosyayı 64 MiB aralıklarla 2 MiB okuyarak yavaş bölgeleri çıkarır.
+  static Future<DiskMap> scanFile(
+    String path, {
+    required int size,
+    bool unbuffered = false,
+    bool Function()? isCancelled,
+    void Function(int done, int total)? onProgress,
   }) async {
-    final fs = await Native.freeSpace(dir.path);
-    final free = (fs['free'] as num?)?.toInt();
-    if (free != null) log('Boş alan: ${fmtBytes(free)}');
-    if (free != null && free < (mb + 300) * _mib) {
-      log('Disk testi iptal: boş alan yetersiz (${mb + 300} MB gerekir)');
-      return;
-    }
-    final f = File('${dir.path}${Platform.pathSeparator}zl_disktest.tmp');
-    final block = Uint8List(_mib);
-    final rnd = Random();
-    for (var i = 0; i < block.length; i++) {
-      block[i] = rnd.nextInt(256);
-    }
-    final total = mb * _mib;
-    final rates = <double>[];
-    var done = 0;
-    var win = 0;
-    var sinceFlush = 0;
-    var winMs = 0;
-    final sw = Stopwatch()..start();
-    final raf = await f.open(mode: FileMode.write);
-    try {
-      while (done < total && !cancelled()) {
-        await raf.writeFrom(block);
-        done += block.length;
-        win += block.length;
-        sinceFlush += block.length;
-        if (sinceFlush >= 32 * _mib) {
-          await raf.flush();
-          sinceFlush = 0;
-        }
-        final ms = sw.elapsedMilliseconds;
-        if (ms - winMs >= 5000) {
-          final r = win * 1000 / (ms - winMs);
-          rates.add(r);
-          log('Disk yazma: ${fmtBytes(done)} / ${fmtBytes(total)} · ${fmtBytes(r)}/sn');
-          win = 0;
-          winMs = ms;
-        }
-      }
-      await raf.flush();
-    } catch (e) {
-      log('Disk testi hatası: $e');
-    } finally {
-      await raf.close();
+    const step = 64 << 20;
+    const probe = 2 << 20;
+    const timeout = Duration(seconds: 5);
+    final total = (size + step - 1) ~/ step;
+    final samples = <DiskSample>[];
+    RawReader? rr;
+    var mode = 'normal';
+    for (var off = 0; off < size; off += step) {
+      if (isCancelled?.call() ?? false) break;
+      final len = min(probe, size - off);
+      final cur = rr ??= await openRawReader(path, probe + 8192, unbuffered);
+      if (cur is WinReader) mode = 'önbelleksiz';
+      final sw = Stopwatch()..start();
+      final fut = cur.read(off, len);
       try {
-        await f.delete();
-      } catch (_) {}
+        await fut.timeout(timeout);
+        final sec = max(sw.elapsedMicroseconds / 1e6, 0.0005);
+        samples.add(DiskSample(off, len / sec / 1048576, false));
+      } on TimeoutException {
+        samples.add(DiskSample(off, 0, true));
+        rr = null; // bekleyen okuma bitince kapanır
+        unawaited(fut.then((Uint8List _) => cur.close(), onError: (Object _) => cur.close()));
+      } catch (_) {
+        samples.add(DiskSample(off, 0, true));
+        rr = null;
+        unawaited(cur.close());
+      }
+      onProgress?.call(samples.length, total);
     }
-    if (cancelled()) return;
-    final st = stats(rates);
-    log(statsText('Disk yazma', st));
-    if (st == null) return;
-    if (collapsed(st)) {
-      log('SONUÇ: depolama yazma hızı ÇÖKÜYOR → takılmanın nedeni telefonun depolaması '
-          '(önbellek dolması / ısınma / boş alan azlığı).');
-    } else {
-      log('SONUÇ: depolama bu transfer hızını rahat karşılıyor → disk sorunu değil.');
-    }
+    await rr?.close();
+    return DiskMap(size, samples, step, mode);
   }
 
-  // -------------------------------------------------------------- dosya okuma testi
-
-  static Future<void> readTest(
-    File f, {
-    required void Function(String) log,
-    required bool Function() cancelled,
-  }) async {
-    final size = await f.length();
-    final raf = await f.open();
-    final rates = <double>[];
-    var done = 0;
-    var win = 0;
-    var winMs = 0;
-    var slowAt = 0;
-    var slowest = double.infinity;
-    final sw = Stopwatch()..start();
+  /// Ağ testi: diske dokunmadan sıfır verisi gönderir. Sonuç bayt/sn.
+  static Future<double> netTest(Peer p, int mb) async {
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     try {
-      while (!cancelled()) {
-        final b = await raf.read(_mib);
-        if (b.isEmpty) break;
-        done += b.length;
-        win += b.length;
-        final ms = sw.elapsedMilliseconds;
-        if (ms - winMs >= 5000) {
-          final r = win * 1000 / (ms - winMs);
-          rates.add(r);
-          if (r < slowest) {
-            slowest = r;
-            slowAt = done;
-          }
-          log('Dosya okuma: ${fmtBytes(done)} / ${fmtBytes(size)} · ${fmtBytes(r)}/sn');
-          win = 0;
-          winMs = ms;
+      final total = mb << 20;
+      final req = await c.putUrl(p.url('/nettest'));
+      req.bufferOutput = false;
+      req.contentLength = total;
+      final chunk = Uint8List(256 << 10);
+      Stream<List<int>> gen() async* {
+        var s = 0;
+        while (s < total) {
+          final n = min(chunk.length, total - s);
+          yield n == chunk.length ? chunk : Uint8List.sublistView(chunk, 0, n);
+          s += n;
         }
       }
-    } catch (e) {
-      log('Okuma testi hatası: $e');
+
+      final sw = Stopwatch()..start();
+      await req.addStream(gen());
+      final res = await req.close();
+      await res.drain<void>();
+      return total / (sw.elapsedMicroseconds / 1e6);
     } finally {
-      await raf.close();
-    }
-    if (cancelled()) return;
-    log(statsText('Dosya okuma', stats(rates)));
-    if (slowest < 3 * _mib) {
-      log('SONUÇ: dosya ${fmtBytes(slowAt)} civarında çok yavaş okunuyor '
-          '(${fmtBytes(slowest)}/sn) → sorun PC diski / dosyanın bulunduğu sürücü.');
-    } else {
-      log('SONUÇ: kaynak dosya hızlı okunuyor → PC diski sorun değil.');
+      c.close(force: true);
     }
   }
 }
