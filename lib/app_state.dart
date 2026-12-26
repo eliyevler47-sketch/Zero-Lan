@@ -21,9 +21,9 @@ class AppState extends ChangeNotifier {
   late String selfName;
   bool ready = false;
   bool autoAccept = true;
-  bool rescueMode = false; // okunamayan sektörleri sıfırla doldurup atla
-  bool unbuffered = false; // Windows: önbelleksiz okuma (deneysel)
-  int speedLimitMB = 0; // 0 = sınırsız
+  bool rescueMode = false;
+  bool unbuffered = false;
+  int speedLimitMB = 0;
   String? status;
   String receiveDir = '';
   List<String> ips = const [];
@@ -32,7 +32,6 @@ class AppState extends ChangeNotifier {
   final transfers = <Transfer>[];
   final logs = <String>[];
 
-  // Tanılama
   bool diagBusy = false;
   String? diagStatus;
   String? netResult;
@@ -75,8 +74,6 @@ class AppState extends ChangeNotifier {
         'platform': Platform.operatingSystem,
         'port': kPort,
       };
-
-  // ---------------------------------------------------------------- başlatma
 
   Future<void> init() async {
     try {
@@ -130,8 +127,6 @@ class AppState extends ChangeNotifier {
     } catch (_) {}
   }
 
-  // ------------------------------------------------------------------ ayarlar
-
   Future<void> _loadSettings() async {
     try {
       final f = _settingsFile;
@@ -167,7 +162,9 @@ class AppState extends ChangeNotifier {
   void setRescueMode(bool v) {
     rescueMode = v;
     saveSettings();
-    log(v ? 'Kurtarma modu açık' : 'Kurtarma modu kapalı');
+    log(v
+        ? 'Kurtarma modu açık (okunamayan/30 sn üzeri parçalar atlanır)'
+        : 'Kurtarma modu kapalı');
     notifyListeners();
   }
 
@@ -208,8 +205,6 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  // ------------------------------------------------------------------- ağ
-
   Future<void> refreshIps() async {
     final l = <String>[];
     try {
@@ -241,7 +236,6 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Başarılıysa null, değilse hata metni döner.
   Future<String?> addManualPeer(String ip) async {
     final host = ip.trim();
     final c = HttpClient()..connectionTimeout = const Duration(seconds: 4);
@@ -267,8 +261,6 @@ class AppState extends ChangeNotifier {
       c.close(force: true);
     }
   }
-
-  // --------------------------------------------------------------- tanılama
 
   Future<void> runNetTest() async {
     final p = selected;
@@ -331,8 +323,6 @@ class AppState extends ChangeNotifier {
     _diagCancel = true;
     notifyListeners();
   }
-
-  // --------------------------------------------------------------- transferler
 
   void addTransfer(Transfer t) {
     transfers.insert(0, t);
@@ -398,7 +388,6 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Gönderimleri sırayla çalıştırır: aynı anda tek akış.
   Future<void> _pump() async {
     if (_pumping) return;
     _pumping = true;
