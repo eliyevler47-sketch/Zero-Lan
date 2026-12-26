@@ -97,6 +97,11 @@ class Sender {
           app.log('Gönderim tamamlandı: ${t.name}');
           app.changed();
           return;
+        } on SourceReadException catch (e) {
+          t.mark(TState.failed, e.message);
+          app.log('${t.name}: ${e.message}');
+          app.changed();
+          return;
         } on _Fatal catch (e) {
           t.mark(e.canceled ? TState.canceled : TState.failed, e.msg);
           app.log('${t.name}: ${e.msg}');
@@ -165,6 +170,9 @@ class Sender {
 
   Future<void> _sendChunk(
       HttpClient c, Peer p, Transfer t, int offset, int len) async {
+    t.mark(TState.active, 'gönderiliyor');
+    app.changed();
+
     final req = await c.putUrl(p.url('/chunk/${t.id}', {'offset': '$offset'}));
     req.bufferOutput = false;
     req.contentLength = len;
@@ -181,12 +189,25 @@ class Sender {
       log: (m) => app.log('[${t.name}] $m'),
     );
 
+    var sentInChunk = 0;
+    var lastBytes = 0;
+    final timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      final delta = sentInChunk - lastBytes;
+      lastBytes = sentInChunk;
+      t.tickSpeed(delta.toDouble());
+      app.changed();
+    });
+
     try {
-      await req.addStream(reader.stream());
+      final stream = reader.stream().map<List<int>>((b) {
+        sentInChunk += b.length;
+        t.done = offset + sentInChunk;
+        return b;
+      });
+      await req.addStream(stream);
       final res = await req.close().timeout(const Duration(minutes: 30));
       final body = await utf8.decoder.bind(res).join();
       if (res.statusCode == 409) {
-        // Alıcı farklı bir committed bildirdi; üst katman prepare ile düzeltecek.
         final m = jsonDecode(body) as Map<String, dynamic>;
         final rec = (m['received'] as num).toInt();
         throw HttpException('offset uyuşmadı: alıcı $rec');
@@ -200,7 +221,10 @@ class Sender {
         app.log('[${t.name}] ${reader.slowRanges.length} yavaş blok @${fmtBytes(offset)}');
       }
     } finally {
+      timer.cancel();
       reader.dispose();
+      t.sourceSlow = false;
+      app.changed();
     }
   }
 
