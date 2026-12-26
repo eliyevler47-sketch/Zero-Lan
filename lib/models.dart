@@ -55,6 +55,8 @@ class Transfer {
   int retries = 0;
   bool cancelRequested = false;
   bool pauseRequested = false;
+  bool sourceSlow = false; // gönderen taraf kaynak disk yavaş mı
+  int skippedBytes = 0; // kurtarma modunda atlanan bayt
 
   bool get finished =>
       state == TState.done || state == TState.failed || state == TState.canceled;
