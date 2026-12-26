@@ -21,7 +21,8 @@ class AppState extends ChangeNotifier {
   late String selfName;
   bool ready = false;
   bool autoAccept = true;
-  bool keepScreenOn = true;
+  bool rescueMode = false; // okunamayan sektörleri sıfırla doldurup atla
+  bool unbuffered = false; // Windows: önbelleksiz okuma (deneysel)
   int speedLimitMB = 0; // 0 = sınırsız
   String? status;
   String receiveDir = '';
@@ -31,12 +32,12 @@ class AppState extends ChangeNotifier {
   final transfers = <Transfer>[];
   final logs = <String>[];
 
-  // Teşhis
-  String rxDiag = ''; // alıcının son 5 sn'lik teşhis satırı (/diag ile gönderene gider)
-  DateTime? rxDiagAt;
-  bool rxTestActive = false;
-  bool testBusy = false;
-  String testInfo = '';
+  // Tanılama
+  bool diagBusy = false;
+  String? diagStatus;
+  String? netResult;
+  DiskMap? diskMap;
+  bool _diagCancel = false;
 
   Future<bool> Function(String from, String name, int size)? onAsk;
   void Function(String)? onMessage;
@@ -47,29 +48,10 @@ class AppState extends ChangeNotifier {
   Timer? _prune;
   File? _settingsFile;
   bool _pumping = false;
-  bool _testCancel = false;
-  bool _screenHeld = false;
 
   void changed() => notifyListeners();
 
   bool get hasCustomFolder => (Storage.customDir ?? '').isNotEmpty;
-
-  @override
-  void notifyListeners() {
-    super.notifyListeners();
-    _syncScreen();
-  }
-
-  /// Aktarım / test sürerken ekranı açık tutar (Wi-Fi güç tasarrufunu önler).
-  void _syncScreen() {
-    final want = Platform.isAndroid &&
-        keepScreenOn &&
-        (testBusy || rxTestActive || transfers.any((t) => t.state == TState.active));
-    if (want != _screenHeld) {
-      _screenHeld = want;
-      unawaited(Native.keepScreen(want));
-    }
-  }
 
   void message(String m) => onMessage?.call(m);
 
@@ -77,7 +59,7 @@ class AppState extends ChangeNotifier {
     final n = DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');
     logs.add('${two(n.hour)}:${two(n.minute)}:${two(n.second)}  $m');
-    if (logs.length > 1500) logs.removeRange(0, logs.length - 1500);
+    if (logs.length > 400) logs.removeRange(0, logs.length - 400);
     notifyListeners();
   }
 
@@ -129,7 +111,6 @@ class AppState extends ChangeNotifier {
         refreshIps();
       });
       log('Zero-Lan başladı: $selfName, port $kPort');
-      unawaited(logSystem());
     } catch (e) {
       status = 'Başlatma hatası: $e';
     }
@@ -157,7 +138,8 @@ class AppState extends ChangeNotifier {
       if (f != null && await f.exists()) {
         final m = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
         autoAccept = (m['autoAccept'] as bool?) ?? true;
-        keepScreenOn = (m['keepScreenOn'] as bool?) ?? true;
+        rescueMode = (m['rescueMode'] as bool?) ?? false;
+        unbuffered = (m['unbuffered'] as bool?) ?? false;
         speedLimitMB = (m['speedLimitMB'] as num?)?.toInt() ?? 0;
         Storage.customDir = m['receiveDir'] as String?;
       }
@@ -168,7 +150,8 @@ class AppState extends ChangeNotifier {
     try {
       await _settingsFile?.writeAsString(jsonEncode({
         'autoAccept': autoAccept,
-        'keepScreenOn': keepScreenOn,
+        'rescueMode': rescueMode,
+        'unbuffered': unbuffered,
         'speedLimitMB': speedLimitMB,
         'receiveDir': Storage.customDir,
       }));
@@ -181,9 +164,17 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setKeepScreen(bool v) {
-    keepScreenOn = v;
+  void setRescueMode(bool v) {
+    rescueMode = v;
     saveSettings();
+    log(v ? 'Kurtarma modu açık' : 'Kurtarma modu kapalı');
+    notifyListeners();
+  }
+
+  void setUnbuffered(bool v) {
+    unbuffered = v;
+    saveSettings();
+    log(v ? 'Önbelleksiz okuma açık (sonraki gönderimde geçerli)' : 'Önbelleksiz okuma kapalı');
     notifyListeners();
   }
 
@@ -275,6 +266,70 @@ class AppState extends ChangeNotifier {
     } finally {
       c.close(force: true);
     }
+  }
+
+  // --------------------------------------------------------------- tanılama
+
+  Future<void> runNetTest() async {
+    final p = selected;
+    if (p == null) {
+      message('Önce bir cihaz seçin');
+      return;
+    }
+    if (diagBusy) return;
+    diagBusy = true;
+    netResult = null;
+    diagStatus = 'Ağ testi çalışıyor (512 MB, disk kullanılmaz)…';
+    notifyListeners();
+    try {
+      final bps = await Diag.netTest(p, 512);
+      netResult = 'Ağ → ${p.name}: ${fmtBytes(bps)}/sn';
+      log('Ağ testi: $netResult');
+    } catch (e) {
+      netResult = 'Ağ testi başarısız: $e';
+      log(netResult!);
+    }
+    diagBusy = false;
+    diagStatus = null;
+    notifyListeners();
+  }
+
+  Future<void> runDiskMap() async {
+    if (diagBusy) return;
+    final res = await FilePicker.platform.pickFiles();
+    final path = res?.files.single.path;
+    if (path == null) return;
+    diagBusy = true;
+    _diagCancel = false;
+    diskMap = null;
+    diagStatus = 'Disk taranıyor…';
+    notifyListeners();
+    try {
+      final size = await File(path).length();
+      final m = await Diag.scanFile(
+        path,
+        size: size,
+        unbuffered: unbuffered,
+        isCancelled: () => _diagCancel,
+        onProgress: (d, t) {
+          diagStatus = 'Disk taranıyor… $d / $t';
+          notifyListeners();
+        },
+      );
+      diskMap = m;
+      log('Disk haritası: ${m.verdict()}');
+    } catch (e) {
+      log('Disk haritası hatası: $e');
+      message('Disk haritası hatası: $e');
+    }
+    diagBusy = false;
+    diagStatus = null;
+    notifyListeners();
+  }
+
+  void cancelDiag() {
+    _diagCancel = true;
+    notifyListeners();
   }
 
   // --------------------------------------------------------------- transferler
@@ -423,126 +478,5 @@ class AppState extends ChangeNotifier {
   void clearFinished(bool incoming) {
     transfers.removeWhere((t) => t.incoming == incoming && t.finished);
     notifyListeners();
-  }
-
-  // ------------------------------------------------------------------ teşhis
-
-  /// Gönderen her 5 sn'de çağırır: kendi satırını yazar, alıcının satırını çeker.
-  Future<void> diagTx({
-    required Peer peer,
-    required Transfer t,
-    required double rate,
-    required double rd,
-    required double bl,
-    required double th,
-  }) async {
-    final lim = speedLimitMB > 0 ? '$speedLimitMB MB/s' : null;
-    log(Diag.txLine(t.name, rate, rd, bl, th, Diag.tcpDelta(), lim));
-    if (rd >= 0.5 && rate < 4 * 1048576 && t.state == TState.active) {
-      t.note = 'PC diski dosyayı yavaş okuyor — dosyayı SSD\'ye kopyalayıp oradan gönderin';
-    }
-    final rx = await _fetchRxDiag(peer);
-    if (rx.isNotEmpty) log('   ↳ Alıcı: $rx');
-  }
-
-  Future<String> _fetchRxDiag(Peer p) async {
-    final c = HttpClient()..connectionTimeout = const Duration(seconds: 3);
-    try {
-      final req = await c.getUrl(p.url('/diag'));
-      final res = await req.close().timeout(const Duration(seconds: 4));
-      final body = await utf8.decoder.bind(res).join();
-      if (res.statusCode != 200) return '';
-      final m = jsonDecode(body) as Map<String, dynamic>;
-      final line = (m['line'] ?? '').toString();
-      if (line.isEmpty) return '';
-      final age = (m['age'] as num?)?.toInt() ?? -1;
-      return age > 7 ? '$line  [$age sn önce]' : line;
-    } catch (_) {
-      return 'alıcıdan teşhis alınamadı (ağ yanıt vermiyor)';
-    } finally {
-      c.close(force: true);
-    }
-  }
-
-  /// Sistem bilgisini günlüğe yazar (Android: Wi-Fi/ısı/depolama, Windows: ağ kartları).
-  Future<void> logSystem() async {
-    if (Platform.isAndroid) {
-      final sys = await Diag.sys();
-      log('Sistem: ${sys.isEmpty ? '(okunamadı)' : sys}');
-      final path = receiveDir.isEmpty ? '/storage/emulated/0' : receiveDir;
-      final fs = await Native.freeSpace(path);
-      final free = (fs['free'] as num?)?.toInt();
-      final total = (fs['total'] as num?)?.toInt();
-      if (free != null && total != null) {
-        log('Depolama: ${fmtBytes(free)} boş / ${fmtBytes(total)}');
-      }
-    } else if (Platform.isWindows) {
-      log('PC ağ bağdaştırıcıları: ${await Diag.adapters()}');
-    }
-  }
-
-  void _tlog(String m) {
-    testInfo = m;
-    log(m);
-  }
-
-  void testStop() {
-    _testCancel = true;
-    testInfo = 'durduruluyor…';
-    notifyListeners();
-  }
-
-  Future<void> _runTest(String name, Future<void> Function() body) async {
-    if (testBusy) return;
-    testBusy = true;
-    _testCancel = false;
-    testInfo = '$name başladı…';
-    log('— $name başladı —');
-    try {
-      await body();
-    } catch (e) {
-      log('$name hatası: $e');
-    }
-    testBusy = false;
-    testInfo = _testCancel ? '$name durduruldu' : '$name bitti';
-    log('— $testInfo —');
-  }
-
-  /// Bu cihazdan seçili cihaza ağ testi (disk ve dosya devre dışı).
-  Future<void> runNetTest(int mb, int streams) async {
-    final peer = selected;
-    if (peer == null) {
-      message('Önce bir cihaz seçin');
-      return;
-    }
-    await _runTest('Ağ testi ($mb MB, $streams akış)', () async {
-      await _sender.speedTest(
-        peer,
-        mb * 1048576,
-        streams,
-        cancelled: () => _testCancel,
-        info: (s) => testInfo = s,
-      );
-    });
-  }
-
-  /// Bu cihazın kayıt klasörüne yazma hızı testi.
-  Future<void> runDiskTest(int mb) async {
-    await _runTest('Disk yazma testi ($mb MB)', () async {
-      final dir = await Storage.receiveDir();
-      await Diag.diskWrite(dir, mb, log: _tlog, cancelled: () => _testCancel);
-    });
-  }
-
-  /// Seçilen dosyanın baştan sona okuma hızı testi (PC'de kullanın).
-  Future<void> runReadTest() async {
-    if (testBusy) return;
-    final res = await FilePicker.platform.pickFiles();
-    if (res == null || res.files.isEmpty) return;
-    final path = res.files.first.path;
-    if (path == null) return;
-    await _runTest('Dosya okuma testi', () async {
-      await Diag.readTest(File(path), log: _tlog, cancelled: () => _testCancel);
-    });
   }
 }
