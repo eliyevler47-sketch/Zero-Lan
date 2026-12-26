@@ -438,6 +438,9 @@ class AppState extends ChangeNotifier {
   }) async {
     final lim = speedLimitMB > 0 ? '$speedLimitMB MB/s' : null;
     log(Diag.txLine(t.name, rate, rd, bl, th, Diag.tcpDelta(), lim));
+    if (rd >= 0.5 && rate < 4 * 1048576 && t.state == TState.active) {
+      t.note = 'PC diski dosyayı yavaş okuyor — dosyayı SSD\'ye kopyalayıp oradan gönderin';
+    }
     final rx = await _fetchRxDiag(peer);
     if (rx.isNotEmpty) log('   ↳ Alıcı: $rx');
   }
