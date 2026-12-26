@@ -5,13 +5,10 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'app_state.dart';
-import 'diag.dart';
 import 'models.dart';
 import 'storage.dart';
 
 const _writeBlock = 1 << 20; // diske 1 MiB'lık bloklarla yaz
-const _highWater = 64 << 20; // bellek kuyruğu bu kadar dolarsa sokete dur de
-const _lowWater = 24 << 20; // bu seviyenin altına inince devam et
 const _flushEvery = 32 << 20; // her 32 MiB'da fsync
 final _idRe = RegExp(r'^[a-f0-9]{8,64}$');
 
@@ -28,83 +25,67 @@ class _Active {
   _Active(this.pos);
   int pos;
   String? error;
-  bool aborted = false;
   final done = Completer<void>();
   StreamSubscription<List<int>>? _sub;
-  void Function()? _onAbort;
+  bool _inputDone = false;
+  void Function()? _check;
 
-  /// Bağlantıyı keser. Kuyruktaki yazılmamış veri ATILIR; gönderen,
-  /// dosyanın gerçek uzunluğundan devam eder.
   void abort(String why) {
-    if (aborted) return;
-    aborted = true;
     error ??= why;
     _sub?.cancel();
-    _onAbort?.call();
+    _inputDone = true;
+    _check?.call();
   }
 
   Future<void> run(HttpRequest r, File part, Transfer t, AppState app) async {
     final f = await part.open(mode: FileMode.append);
+    // Telefonda 64 MiB, PC'de (az RAM'li olabilir) 32 MiB bellek kuyruğu.
+    final high = Platform.isAndroid ? (64 << 20) : (32 << 20);
+    final low = Platform.isAndroid ? (24 << 20) : (12 << 20);
     Timer? idle;
     Timer? tick;
     try {
       final queue = Queue<Uint8List>();
-      final win = RxWin();
       var queued = 0;
       var writing = false;
       var paused = false;
-      var inputDone = false;
       var sinceFlush = 0;
       var lastAct = DateTime.now();
       var writeStart = DateTime.now();
       var lastPos = pos;
-      var ticks = 0;
-      var warned = false;
       final fin = Completer<void>();
       t.smoothSpeed = 0;
 
       void maybeFinish() {
-        if (inputDone && !writing && (queue.isEmpty || aborted) && !fin.isCompleted) {
+        if (_inputDone && queue.isEmpty && !writing && !fin.isCompleted) {
           fin.complete();
         }
       }
 
-      _onAbort = () {
-        queue.clear();
-        queued = 0;
-        inputDone = true;
-        maybeFinish();
-      };
+      _check = maybeFinish;
 
       Future<void> writer() async {
         writing = true;
         try {
-          while (queue.isNotEmpty && !aborted) {
+          while (queue.isNotEmpty) {
             final bb = BytesBuilder(copy: false);
             while (queue.isNotEmpty && bb.length < _writeBlock) {
               bb.add(queue.removeFirst());
             }
             final data = bb.takeBytes();
             writeStart = DateTime.now();
-            final sw = Stopwatch()..start();
             await f.writeFrom(data);
             pos += data.length;
             queued -= data.length;
-            if (queued < 0) queued = 0;
             sinceFlush += data.length;
             if (sinceFlush >= _flushEvery) {
               await f.flush();
               sinceFlush = 0;
             }
-            final ms = sw.elapsedMilliseconds;
-            if (ms > win.maxWriteMs) win.maxWriteMs = ms;
             lastAct = DateTime.now();
             t.done = pos;
-            if (warned) {
-              warned = false;
-              t.note = '';
-            }
-            if (paused && queued <= _lowWater && !aborted) {
+            if (t.note.startsWith('Depolama')) t.note = '';
+            if (paused && queued <= low) {
               paused = false;
               _sub?.resume();
             }
@@ -113,7 +94,7 @@ class _Active {
           error ??= '$e';
           queue.clear();
           queued = 0;
-          inputDone = true;
+          _inputDone = true;
           _sub?.cancel();
         } finally {
           writing = false;
@@ -121,87 +102,50 @@ class _Active {
         }
       }
 
-      // 200 ms'lik örnekleme: ağ mı, disk mi bekliyor?
-      tick = Timer.periodic(const Duration(milliseconds: 200), (_) {
-        ticks++;
-        win.total++;
-        if (!writing) {
-          win.starve++;
-        } else if (paused) {
-          win.pause++;
-        } else {
-          win.write++;
-        }
-        // Birikmiş küçük artık varsa 200 ms içinde yaz (birleştirme beklemesi).
-        if (!writing && queue.isNotEmpty && !aborted) unawaited(writer());
-        if (ticks % 5 == 0) {
-          t.tickSpeed((pos - lastPos).toDouble());
-          lastPos = pos;
-          app.changed();
-        }
-        if (ticks % 25 == 0) {
-          final snap = win.copy();
-          win.reset();
-          final q = queued;
-          unawaited(() async {
-            final sys = await Diag.sys();
-            final line = Diag.rxLine(t.name, snap, q, sys);
-            if (line.isNotEmpty) {
-              app.rxDiag = line;
-              app.rxDiagAt = DateTime.now();
-              app.log(line);
-            }
-          }());
-        }
+      tick = Timer.periodic(const Duration(seconds: 1), (_) {
+        t.tickSpeed((pos - lastPos).toDouble());
+        lastPos = pos;
+        app.changed();
       });
 
       idle = Timer.periodic(const Duration(seconds: 3), (_) {
         final now = DateTime.now();
-        if (now.difference(lastAct) > const Duration(seconds: 45)) {
+        // Gönderen disk yavaş okuyorsa veri seyrek gelir; erken kesme.
+        if (now.difference(lastAct) > const Duration(seconds: 180)) {
           abort('zaman aşımı');
         }
-        if (writing && !warned && now.difference(writeStart) > const Duration(seconds: 10)) {
-          warned = true;
-          final sec = now.difference(writeStart).inSeconds;
-          t.note = 'Depolama yazması $sec sn gecikti';
-          app.log('UYARI: depolama yazması $sec sn takıldı (${t.name} @ ${fmtBytes(pos)})');
+        if (writing && now.difference(writeStart) > const Duration(seconds: 10)) {
+          t.note = 'Depolama yazması ${now.difference(writeStart).inSeconds} sn gecikti';
         }
       });
 
-      if (aborted) {
-        inputDone = true;
-        maybeFinish();
-      } else {
-        _sub = r.listen(
-          (chunk) {
-            final c = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
-            lastAct = DateTime.now();
-            win.rx += c.length;
-            queue.add(c);
-            queued += c.length;
-            if (!writing && queued >= _writeBlock) unawaited(writer());
-            if (!paused && queued >= _highWater) {
-              paused = true;
-              _sub?.pause();
-            }
-          },
-          onDone: () {
-            inputDone = true;
-            if (!writing && queue.isNotEmpty && !aborted) unawaited(writer());
-            maybeFinish();
-          },
-          onError: (Object e) {
-            error ??= '$e';
-            inputDone = true;
-            maybeFinish();
-          },
-          cancelOnError: true,
-        );
-      }
+      _sub = r.listen(
+        (chunk) {
+          final c = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
+          lastAct = DateTime.now();
+          queue.add(c);
+          queued += c.length;
+          if (!writing) unawaited(writer());
+          if (!paused && queued >= high) {
+            paused = true;
+            _sub?.pause();
+          }
+        },
+        onDone: () {
+          _inputDone = true;
+          maybeFinish();
+        },
+        onError: (Object e) {
+          error ??= '$e';
+          _inputDone = true;
+          maybeFinish();
+        },
+        cancelOnError: true,
+      );
 
       await fin.future;
     } finally {
-      _onAbort = null;
+      _check = null;
       idle?.cancel();
       tick?.cancel();
       try {
@@ -218,11 +162,6 @@ class Receiver {
   HttpServer? _server;
   final _sessions = <String, _Session>{};
   final _canceled = <String, DateTime>{};
-
-  int _testActive = 0;
-  int _testBytes = 0;
-  int _testLast = 0;
-  Timer? _testTimer;
 
   Future<void> start() async {
     final s = await HttpServer.bind(InternetAddress.anyIPv4, kPort, shared: true);
@@ -251,27 +190,14 @@ class Receiver {
     return at != null && DateTime.now().difference(at) < const Duration(minutes: 2);
   }
 
-  /// Çalışan yüklemeyi durdurur ve tamamen bitmesini bekler.
-  Future<void> _stop(_Session s, String why) async {
-    final a = s.active;
-    if (a == null) return;
-    a.abort(why);
-    await a.done.future.timeout(const Duration(seconds: 20), onTimeout: () {});
-  }
-
   Future<void> _route(HttpRequest r) async {
     final seg = r.uri.pathSegments;
     if (r.method == 'GET' && r.uri.path == '/') return _statusPage(r);
     if (r.method == 'GET' && seg.length == 1 && seg[0] == 'info') {
       return _json(r, 200, app.selfInfo());
     }
-    if (r.method == 'GET' && seg.length == 1 && seg[0] == 'diag') {
-      final at = app.rxDiagAt;
-      final age = at == null ? -1 : DateTime.now().difference(at).inSeconds;
-      return _json(r, 200, {'line': app.rxDiag, 'age': age});
-    }
-    if (r.method == 'PUT' && seg.length == 1 && seg[0] == 'speedtest') {
-      return _speedTest(r);
+    if (r.method == 'PUT' && seg.length == 1 && seg[0] == 'nettest') {
+      return _netTest(r);
     }
     if (r.method == 'POST' && seg.length == 1 && seg[0] == 'prepare') {
       return _prepare(r);
@@ -288,6 +214,15 @@ class Receiver {
     return _json(r, 404, {'error': 'bulunamadı'});
   }
 
+  /// Ağ testi: gelen veriyi diske yazmadan sayıp atar.
+  Future<void> _netTest(HttpRequest r) async {
+    var n = 0;
+    await for (final c in r) {
+      n += c.length;
+    }
+    await _json(r, 200, {'bytes': n});
+  }
+
   /// Tarayıcıdan canlı durum: http://CİHAZ_IP:53318/
   Future<void> _statusPage(HttpRequest r) async {
     const esc = HtmlEscape();
@@ -302,50 +237,9 @@ class Receiver {
           '${fmtBytes(t.speed)}/sn • ${esc.convert(t.state.name)}<br>'
           '<small>${esc.convert(t.note)}</small></p>');
     }
-    if (app.rxDiag.isNotEmpty) {
-      b.write('<p><small>${esc.convert(app.rxDiag)}</small></p>');
-    }
     r.response.headers.contentType = ContentType.html;
     r.response.write(b.toString());
     await r.response.close();
-  }
-
-  /// Ağ testi: gövdeyi okuyup atar. Disk ve kaynak dosya devrede değildir.
-  Future<void> _speedTest(HttpRequest r) async {
-    _testActive++;
-    app.rxTestActive = true;
-    if (_testActive == 1) {
-      _testBytes = 0;
-      _testLast = 0;
-      app.log('Ağ testi alınıyor…');
-      app.changed();
-      _testTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
-        final d = _testBytes - _testLast;
-        _testLast = _testBytes;
-        final sys = await Diag.sys();
-        app.log('Ağ testi (alıcı): toplam ${fmtBytes(_testBytes)}'
-            ' · son 5 sn ${fmtBytes(d / 5)}/sn${sys.isEmpty ? '' : ' · $sys'}');
-      });
-    }
-    var got = 0;
-    try {
-      await for (final c in r) {
-        got += c.length;
-        _testBytes += c.length;
-      }
-    } catch (_) {}
-    _testActive--;
-    if (_testActive <= 0) {
-      _testActive = 0;
-      _testTimer?.cancel();
-      _testTimer = null;
-      app.rxTestActive = false;
-      app.log('Ağ testi alındı: ${fmtBytes(_testBytes)}');
-      app.changed();
-    }
-    try {
-      await _json(r, 200, {'bytes': got});
-    } catch (_) {}
   }
 
   Future<void> _prepare(HttpRequest r) async {
@@ -369,9 +263,6 @@ class Receiver {
       _sessions[id] = s;
       app.addTransfer(t);
       app.log('Gelen dosya: $name (${fmtBytes(size)}) ← $from');
-    } else {
-      // Eski bağlantı hâlâ yazıyorsa önce onu bitir ki dosya uzunluğu doğru okunsun.
-      await _stop(s, 'yeni bağlantı');
     }
     final got = await s.part.exists() ? await s.part.length() : 0;
     s.t.done = got;
@@ -385,7 +276,11 @@ class Receiver {
     if (s == null) return _json(r, 404, {'error': 'önce prepare gerekli'});
     final offset = int.tryParse(r.uri.queryParameters['offset'] ?? '') ?? -1;
 
-    await _stop(s, 'yeni bağlantı');
+    final prev = s.active;
+    if (prev != null) {
+      prev.abort('yeni bağlantı');
+      await prev.done.future.timeout(const Duration(seconds: 15), onTimeout: () {});
+    }
 
     final have = await s.part.exists() ? await s.part.length() : 0;
     if (offset != have) {
@@ -421,7 +316,11 @@ class Receiver {
   Future<void> _complete(HttpRequest r, String id) async {
     final s = _sessions[id];
     if (s == null) return _json(r, 404, {'error': 'oturum yok'});
-    await _stop(s, 'tamamlandı');
+    final a = s.active;
+    if (a != null) {
+      a.abort('tamamlandı');
+      await a.done.future.timeout(const Duration(seconds: 15), onTimeout: () {});
+    }
     final len = await s.part.exists() ? await s.part.length() : 0;
     if (len != s.size) return _json(r, 409, {'received': len});
     final dest = await Storage.uniqueFile(s.part.parent, s.name);
@@ -440,7 +339,11 @@ class Receiver {
   Future<void> _senderCancel(HttpRequest r, String id) async {
     final s = _sessions.remove(id);
     if (s != null) {
-      await _stop(s, 'iptal');
+      final a = s.active;
+      if (a != null) {
+        a.abort('iptal');
+        await a.done.future.timeout(const Duration(seconds: 15), onTimeout: () {});
+      }
       try {
         if (await s.part.exists()) await s.part.delete();
       } catch (_) {}
@@ -456,7 +359,11 @@ class Receiver {
     _canceled[t.id] = DateTime.now();
     final s = _sessions.remove(t.id);
     if (s != null) {
-      await _stop(s, 'iptal');
+      final a = s.active;
+      if (a != null) {
+        a.abort('iptal');
+        await a.done.future.timeout(const Duration(seconds: 15), onTimeout: () {});
+      }
       try {
         if (await s.part.exists()) await s.part.delete();
       } catch (_) {}
